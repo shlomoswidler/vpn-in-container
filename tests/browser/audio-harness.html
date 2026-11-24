@@ -14,14 +14,22 @@ body.fail { background: rgb(200, 0, 0); }
 <div id="target"></div>
 <pre id="result"></pre>
 <script>
-// Any script or module-loading error fails the run visibly.
+// Any script or module-loading error fails the run visibly, except the one rejection the
+// module expects (window.expectedRejection, set at its end).
 function reportError(message) {
     document.body.className = 'fail';
     document.title = 'audio harness: FAIL';
     document.getElementById('result').textContent = JSON.stringify({ error: String(message) });
 }
+window.expectedRejection = () => false;
 window.addEventListener('error', e => reportError(e.message || (e.target && e.target.src)), true);
-window.addEventListener('unhandledrejection', e => reportError(e.reason));
+window.addEventListener('unhandledrejection', e => {
+    if (window.expectedRejection(e.reason)) {
+        e.preventDefault();
+        return;
+    }
+    reportError(e.reason);
+});
 </script>
 <script type="module">
 // Runs the image's real PCMPlayer (app/pcm-player.min.js, the web UI's audio decoder) on
@@ -238,13 +246,25 @@ right = measure(rightTap, RIGHT_HZ, rate);
 record('a stream a byte off is not the tone', left.rms > 0 && left.fraction < 0.5 &&
     right.fraction < 0.5, details(left, right));
 
+// If the context never started running (case 2 failed: Firefox's audio output can stall
+// under load, docs/agents_output/debugging/browser-firefox-audio-resume.md), the resume()
+// the player calls as it builds its context (createAudioContext in pcm-player.min.js, with no
+// rejection handler) is still pending, and destroy()'s close() rejects it with an
+// InvalidStateError (Firefox: "Closed before resume completed"; Chrome: "AudioContext is
+// closed."). That is the failure case 2 already records; reported as an error, it would
+// replace the cases in #result.
+const contextState = ctx.state;
+if (contextState !== 'running') {
+    window.expectedRejection = reason =>
+        reason instanceof DOMException && reason.name === 'InvalidStateError';
+}
 player.destroy();
 const failures = cases.filter(c => !c.ok).map(c => c.name);
 const passed = failures.length === 0;
 document.body.className = passed ? 'pass' : 'fail';
 document.title = `audio harness: ${passed ? 'PASS' : 'FAIL'}`;
 document.getElementById('result').textContent =
-    JSON.stringify({ total: cases.length, failed: failures.length, failures, cases });
+    JSON.stringify({ total: cases.length, failed: failures.length, failures, contextState, cases });
 </script>
 </body>
 </html>
