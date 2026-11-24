@@ -78,7 +78,7 @@ def original(overlay) -> bytes:
 
 
 # The image's files: noVNC v1.6.0 and v1.7.0's core/util/cursor.js, which the firefox
-# image ships as is, and jlesage/firefox v26.09.1's app/ui.js (the base image's own UI) and
+# image ships as is, and jlesage/firefox v26.11.1's app/ui.js (the base image's own UI) and
 # /etc/services.d/app/kill (the script that quits Firefox when the container stops).
 RECORDED = {
     "cursor.js": "adabe605d73f38e5f29abd302489d4b9e98a9e495823a06a2edbe7f6744856fa",

@@ -122,7 +122,7 @@ services:
     # Pinned: config/novnc/cursor.js, config/novnc/ui.js, config/firefox-services/kill and
     # config/cursors/ are built against this version. Re-check them before upgrading (see
     # config/cursors/README.md).
-    image: jlesage/firefox:v26.09.1@sha256:302aa068dcfa46a2d248771c998f67377383554df8940252caef42b99c13eb65
+    image: jlesage/firefox:v26.11.1@sha256:9b6f819004868a74a14fb1d82f4b2655a316cc99cf58c60bf41cbdb84bf8a08f
     container_name: firefox-novnc
     logging: *logging
     network_mode: service:vpn

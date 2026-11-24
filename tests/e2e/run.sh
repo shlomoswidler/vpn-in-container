@@ -1394,9 +1394,12 @@ color_pixels() {
 
 # Quit & Restart's question (single-window.cfg) is a dialog inside the browser
 # window, with no window of its own. Its default button, Quit & Restart, has
-# the accent color of the image's dark theme (DARK_MODE=1), #00CADB: measured
-# on v26.09.1, 3687 such pixels at 1920x1080, near the top middle of the
-# screen, and none in the screenshots without the dialog. Firefox shows the
+# the accent color of the image's dark theme (DARK_MODE=1), #B89CFF, Firefox's
+# Nova design's (browser.nova.enabled, on by default in Firefox 160; with it
+# off, as in Firefox 151, it was #00CADB): measured on v26.11.1, 3630 such
+# pixels at 1920x1080, near the top middle of the screen (the button and
+# Cancel's border), and none in the screenshots without the dialog, with or
+# without the main menu open. Firefox shows the
 # dialog only after it has moved the focus into it (SubDialog.sys.mjs,
 # resizeDialog), so a key pressed once it shows reaches it.
 QUESTION_MIN=1000
@@ -1408,7 +1411,7 @@ quit_restart_answer() {
     need_probe
     deadline=$((SECONDS + 15))
     until (($(color_pixels "$((DISPLAY_W / 4))" 0 "$((DISPLAY_W / 2))" "$((DISPLAY_H / 3))" \
-        00cadb 16) >= QUESTION_MIN)); do
+        b89cff 16) >= QUESTION_MIN)); do
         ((SECONDS < deadline)) || return 1
         sleep 0.2
     done
@@ -1416,9 +1419,9 @@ quit_restart_answer() {
 }
 
 # The item of the main menu that the keyboard selected has a focus ring,
-# #3584E4: measured on v26.09.1, 1232 such pixels around Quit & Restart, the
+# #3584E4: measured on v26.11.1, 1268 such pixels around Quit & Restart, the
 # last item, whose bottom is 14 px above the bottom of the menu's window, and
-# none while no item is selected.
+# none there while no item is selected.
 SELECTED_MIN=500
 # appmenu_last_item KEY: opens Firefox's main menu (the ☰ button at the right
 # end of the toolbar), selects its last item, Quit & Restart, with End, chooses

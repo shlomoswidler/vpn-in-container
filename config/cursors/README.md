@@ -95,7 +95,7 @@ image changed in that file. For each, three files in the overlay's directory
   its image directory (`/opt/noVNC` or `/etc/services.d/app`). For
   `cursor.js`, noVNC v1.6.0's and v1.7.0's, unchanged; for `ui.js`, the base
   image's (jlesage/docker-baseimage-gui) own web UI; for `kill`,
-  jlesage/firefox's own. jlesage/firefox v26.09.1 ships all three.
+  jlesage/firefox's own. jlesage/firefox v26.11.1 ships all three.
 - `NAME.patch`: the change, as `diff -u` output. `cursor.js.patch` adds the
   `nativeCursorKeyword` import from `cursor-keyword.js` and the keyword check at
   the top of `Cursor.change()`. `ui.js.patch` adds, in `connectFinished()`, an
