@@ -40,8 +40,9 @@ class ServiceArgsTests(unittest.TestCase):
     def test_browser_environment_and_ff_prefs_pass_through(self):
         args = self.args(
             environment={
-                "XCURSOR_SIZE": "24",
+                "DISPLAY_WIDTH": "1920",
                 "WEB_AUDIO": "1",
+                "WEB_MICROPHONE": "0",
                 "KEEP_APP_RUNNING": "1",
                 "FF_PREF_B": "b.pref=1",
                 "FF_PREF_A": "a.pref=true",
@@ -51,19 +52,36 @@ class ServiceArgsTests(unittest.TestCase):
         self.assertEqual(
             option_values(args, "-e"),
             [
-                "XCURSOR_SIZE=24",
+                "DISPLAY_WIDTH=1920",
                 "WEB_AUDIO=1",
+                "WEB_MICROPHONE=0",
                 "KEEP_APP_RUNNING=1",
                 "FF_PREF_A=a.pref=true",
                 "FF_PREF_B=b.pref=1",
             ],
         )
 
+    def test_cursor_theme_settings_pass_through(self):
+        # The service sets none, but tests/e2e/run.sh refuses arguments that hold one (they
+        # would override the image's viewer-cursor theme), so they must reach it.
+        args = self.args(
+            environment={"XCURSOR_THEME": "other", "XCURSOR_SIZE": "24"},
+            volumes=[
+                {"source": "/r/a", "target": "/opt/base/share/icons/a", "read_only": True},
+                {"source": "/r/b", "target": "/usr/share/icons/b", "read_only": True},
+            ],
+        )
+        self.assertEqual(option_values(args, "-e"), ["XCURSOR_THEME=other", "XCURSOR_SIZE=24"])
+        self.assertEqual(
+            option_values(args, "-v"),
+            ["/r/a:/opt/base/share/icons/a:ro", "/r/b:/usr/share/icons/b:ro"],
+        )
+
     def test_only_read_only_mounts_under_the_browser_directories_pass_through(self):
         args = self.args(
             volumes=[
                 {"source": "/r/cursors", "target": "/usr/share/icons/x", "read_only": True},
-                {"source": "/r/init.sh", "target": "/etc/cont-init.d/57.sh", "read_only": True},
+                {"source": "/r/init.sh", "target": "/etc/cont-init.d/54.sh", "read_only": True},
                 {"source": "/r/kill", "target": "/etc/services.d/app/kill", "read_only": True},
                 {"source": "/r/sync", "target": "/etc/services.d/xrdb/sync", "read_only": True},
                 {"source": "/r/run", "target": "/etc/services.d/app/run"},
@@ -75,7 +93,7 @@ class ServiceArgsTests(unittest.TestCase):
             option_values(args, "-v"),
             [
                 "/r/cursors:/usr/share/icons/x:ro",
-                "/r/init.sh:/etc/cont-init.d/57.sh:ro",
+                "/r/init.sh:/etc/cont-init.d/54.sh:ro",
                 "/r/kill:/etc/services.d/app/kill:ro",
                 "/r/sync:/etc/services.d/xrdb/sync:ro",
             ],

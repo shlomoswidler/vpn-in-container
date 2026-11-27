@@ -1,8 +1,7 @@
 """Tests for tests/image_overlays.py and the files it checks.
 
-Each overlay must be exactly the firefox image's file plus its patch: config/novnc/cursor.js
-the image's /opt/noVNC/core/util/cursor.js plus config/novnc/cursor.js.patch,
-config/novnc/ui.js its /opt/noVNC/app/ui.js plus config/novnc/ui.js.patch, and
+Each overlay must be exactly the firefox image's file plus its patch: config/novnc/ui.js the
+image's /opt/noVNC/app/ui.js plus config/novnc/ui.js.patch, and
 config/firefox-services/kill its /etc/services.d/app/kill plus
 config/firefox-services/kill.patch. The repo does not hold the image's files, only their
 checksums (NAME.upstream.sha256): each original is rebuilt here by taking the patch back out of
@@ -77,22 +76,17 @@ def original(overlay) -> bytes:
     )
 
 
-# The image's files: noVNC v1.6.0 and v1.7.0's core/util/cursor.js, which the firefox
-# image ships as is, and jlesage/firefox v26.11.1's app/ui.js (the base image's own UI) and
-# /etc/services.d/app/kill (the script that quits Firefox when the container stops).
+# The image's files: jlesage/firefox v26.11.3's app/ui.js (the base image's own UI, from
+# jlesage/docker-baseimage-gui v4.15.1), and /etc/services.d/app/kill (the script that quits
+# Firefox when the container stops), the same in v26.11.1 and v26.11.3.
 RECORDED = {
-    "cursor.js": "adabe605d73f38e5f29abd302489d4b9e98a9e495823a06a2edbe7f6744856fa",
-    "ui.js": "6ee695b83157f4fa455e2580cfe2ba454cb983c6d17ba324df5aea15c872c5e4",
+    "ui.js": "aadade276aa2548e75de697000c8f9039723ebae0c23ddcacd5e960ca7e9689a",
     "kill": "ddd125fb476c46328927905d8ebacc8dc25f4d21c98c690b9062dc3026918df8",
 }
 # (a line the patch adds, an edit of it), and (a line it leaves, an edit of it).
 EDITS = {
-    "cursor.js": (
-        (b"const keyword = ", b"let keyword = "),
-        (b"_position", b"_positionX"),
-    ),
     "ui.js": (
-        (b"// Reconnected after the first user interaction", b"// Reconnected"),
+        (b"// Tell the user if the browser does not start the sound.", b"// Tell the user."),
         (b"disconnectFinished(e) {", b"disconnectFinished(event) {"),
     ),
     "kill": (
@@ -169,7 +163,6 @@ class OverlayTableTests(unittest.TestCase):
         self.assertEqual(
             [tuple(overlay) for overlay in overlays.OVERLAYS],
             [
-                ("config/novnc", "cursor.js", "/opt/noVNC", "core/util/cursor.js"),
                 ("config/novnc", "ui.js", "/opt/noVNC", "app/ui.js"),
                 ("config/firefox-services", "kill", "/etc/services.d/app", "kill"),
             ],
@@ -178,7 +171,7 @@ class OverlayTableTests(unittest.TestCase):
     def test_the_target_is_the_image_files_absolute_path(self):
         self.assertEqual(
             [overlay.target for overlay in overlays.OVERLAYS],
-            ["/opt/noVNC/core/util/cursor.js", "/opt/noVNC/app/ui.js", "/etc/services.d/app/kill"],
+            ["/opt/noVNC/app/ui.js", "/etc/services.d/app/kill"],
         )
 
     def test_the_repo_files_are_in_the_overlays_repo_directory(self):
@@ -239,9 +232,7 @@ class AdditionTableTests(unittest.TestCase):
         # `docker cp` of a directory onto one a file copied before it created would copy it
         # inside that one (IMAGE_ROOT/etc/services.d/services.d).
         paths = overlays.image_paths()
-        self.assertEqual(
-            paths, ["/etc/services.d", "/opt/noVNC/core/util/cursor.js", "/opt/noVNC/app/ui.js"]
-        )
+        self.assertEqual(paths, ["/etc/services.d", "/opt/noVNC/app/ui.js"])
         for path in paths:
             for other in paths:
                 with self.subTest(path=path, other=other):
@@ -335,33 +326,34 @@ class CommittedOverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(overlays.PatchError, r"core/util/cursor\.js` line"):
             overlays.recorded_sha256(moved)
 
-    def test_the_ui_patch_only_adds_the_reconnect_branch_and_the_sound_start_check(self):
-        # Minimal: nothing upstream is removed. The first hunk is one else-if branch, after the
-        # first-interaction listener, that restores audio from the volume slider; the other
-        # three add the sound-start check: the method (before updateAudio), its call where
-        # updateAudio turns sound on, and the timer cleared where it turns sound off.
+    def test_the_ui_patch_only_adds_the_sound_start_check(self):
+        # Minimal: nothing upstream is removed, and the three hunks add the sound-start check:
+        # the method (before updateAudio), its call where updateAudio turns sound on, and the
+        # timer cleared where it turns sound off.
         text = UI.patch_file.read_bytes()
         lines = text.splitlines()
         removed = [line for line in lines[2:] if line.startswith(b"-")]
         self.assertEqual(removed, [])
         hunks = [hunk.splitlines()[1:] for hunk in text.split(b"\n@@ ")[1:]]
-        self.assertEqual(len(hunks), 4)
-        added = [line[1:].strip() for line in hunks[0] if line.startswith(b"+")]
-        self.assertEqual(added[0], b"} else if (UI.audioContext) {")
-        self.assertEqual(added[-1], b"UI.updateAudioVolume();")
-        self.assertTrue(all(line.startswith(b"//") for line in added[1:-1]))
+        self.assertEqual(len(hunks), 3)
+        # The reconnect branch is the image's own now (v26.11.3): the patch does not add it,
+        # and the patched file has it once, in connectFinished after the first-interaction
+        # listener.
+        self.assertNotIn(b"else if (UI.audioContext)", text)
         patched = UI.path.read_text()
+        self.assertEqual(patched.count("} else if (UI.audioContext) {"), 1)
         connect = patched.index("    connectFinished(e) {")
         branch = patched.index("} else if (UI.audioContext) {")
-        disconnect = patched.index("    disconnectFinished(e) {")
         self.assertLess(connect, branch)
-        self.assertLess(branch, disconnect)
+        self.assertLess(branch, patched.index("    disconnectFinished(e) {"))
         self.assertLess(patched.index("UI.audioContext.firstInteractionHandled = true;"), branch)
         # The sound-start check: defined once, called once where sound is turned on (after the
-        # player starts), its timer cleared once where sound is turned off.
+        # player starts, which builds the player's AudioContext the check reads), its timer
+        # cleared once where sound is turned off.
         self.assertEqual(patched.count("    checkAudioStarted() {"), 1)
         self.assertEqual(patched.count("UI.checkAudioStarted();"), 1)
         self.assertEqual(patched.count("clearTimeout(UI.audioContext.startCheckTimer);"), 2)
+        self.assertEqual(patched.count("const ctx = UI.audioContext.player.audioCtx;"), 1)
         self.assertIn(
             'AUDIO_START_MESSAGE: "Sound did not start. Reload the page, then click in it.",',
             patched,
@@ -452,11 +444,8 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         # The image's services directory whole (kill is in it, and the xrdb service the
-        # addition is checked against), then the noVNC overlays.
-        self.assertEqual(
-            result.stdout,
-            "/etc/services.d\n/opt/noVNC/core/util/cursor.js\n/opt/noVNC/app/ui.js\n",
-        )
+        # addition is checked against), then the noVNC overlay.
+        self.assertEqual(result.stdout, "/etc/services.d\n/opt/noVNC/app/ui.js\n")
 
     def test_the_recorded_originals_pass(self):
         self.write_image_files()
@@ -482,7 +471,7 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL  the image has its own /etc/services.d/xrdb/sync", result.stderr)
         self.assertIn("config/firefox-services/xrdb-sync", result.stderr)
-        self.assertIn("config/cursors/README.md", result.stderr)
+        self.assertIn("config/firefox-services/README.md", result.stderr)
         self.assertNotIn("FAIL  the image has no", result.stderr)
         # The overlays are still checked, and pass.
         self.assertIn("ok    the image's /etc/services.d/app/kill", result.stdout)
@@ -516,23 +505,14 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("Docker creates one holding only that file", result.stderr)
         self.assertIn("ok    the image's /etc/services.d/app/kill", result.stdout)
 
-    def test_a_changed_cursor_js_fails(self):
-        self.write_image_files({"cursor.js": (b"_position", b"_where")})
-        result = self.run_check(str(self.image_root))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("the image's /opt/noVNC/core/util/cursor.js changed", result.stderr)
-        self.assertIn("config/cursors/README.md", result.stderr)
-        # The other files are still checked, and pass.
-        self.assertIn("ok    the image's /opt/noVNC/app/ui.js", result.stdout)
-        self.assertIn("ok    the image's /etc/services.d/app/kill", result.stdout)
-
     def test_a_changed_ui_js_fails(self):
         self.write_image_files({"ui.js": (b"disconnectFinished(e) {", b"disconnectFinished(ev) {")})
         result = self.run_check(str(self.image_root))
         self.assertEqual(result.returncode, 1)
         self.assertIn("the image's /opt/noVNC/app/ui.js changed", result.stderr)
         self.assertIn("config/novnc/ui.js.patch", result.stderr)
-        self.assertIn("ok    the image's /opt/noVNC/core/util/cursor.js", result.stdout)
+        # The other file is still checked, and passes.
+        self.assertIn("ok    the image's /etc/services.d/app/kill", result.stdout)
 
     def test_a_changed_kill_fails(self):
         # A new image's kill script that waits longer: the overlay would hide the change.
@@ -542,8 +522,8 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("the image's /etc/services.d/app/kill changed", result.stderr)
         self.assertIn("config/firefox-services/kill.upstream.sha256", result.stderr)
         self.assertIn("re-apply config/firefox-services/kill.patch", result.stderr)
+        self.assertIn("config/firefox-services/README.md", result.stderr)
         self.assertIn("ok    the image's /opt/noVNC/app/ui.js", result.stdout)
-        self.assertIn("ok    the image's /opt/noVNC/core/util/cursor.js", result.stdout)
 
     def test_a_missing_file_fails(self):
         self.write_image_files()
@@ -562,7 +542,7 @@ class CommandLineTests(unittest.TestCase):
             path.write_bytes(self.originals[overlay.name])
         result = self.run_check(str(self.image_root))
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stderr.count("FAIL  cannot read the image's "), 3)
+        self.assertEqual(result.stderr.count("FAIL  cannot read the image's "), 2)
         self.assertIn("FAIL  the image has no /etc/services.d/xrdb/run", result.stderr)
 
     def test_usage(self):

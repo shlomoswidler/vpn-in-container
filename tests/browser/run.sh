@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Browser tests of the web UI's client side: the patched noVNC Cursor class,
-# and the audio player.
+# Browser tests of the web UI's client side: the image's noVNC Cursor class
+# (native cursors), and the audio player.
 #
 # Copies noVNC's core/ and the audio player (app/pcm-player.min.js and the
-# app/unmute.min.js it imports) from the firefox service's image, overlays the
-# repo's config/novnc files the service mounts, serves them with harness.html,
-# the generated cases.js and audio-harness.html on 127.0.0.1, and loads each
-# harness in headless Chrome and headless Firefox. The cursor harness's result is
+# app/unmute.min.js it imports) from the firefox service's image, and its cursor
+# theme (viewer-cursor), serves them with harness.html, the cases.js generated
+# from that theme and audio-harness.html on 127.0.0.1, and loads each harness in
+# headless Chrome and headless Firefox. The cursor harness's result is
 # read with --dump-dom in Chrome; everything else is driven by page-result.mjs
 # (browser.mjs: the DevTools Protocol for Chrome, WebDriver BiDi for Firefox).
 # The audio harness runs in real time and needs a real click. Each run uses a
@@ -33,9 +33,10 @@
 # and checks that Ctrl+` typed in the web UI shows the other window (see that
 # file). At the same time, in the same container, web-ui-banner.mjs checks the
 # web UI's warning that sound did not start (config/novnc/ui.js): with resume()
-# stubbed never to settle (or to settle late), in two browsers of its own, the
-# warning shows within its wait, does not show when sound is off or muted, and
-# goes away when sound starts late (see that file).
+# stubbed never to settle and a started AudioContext made to report "suspended"
+# (until a set time, for a late start), in two browsers of its own, the warning
+# shows within its wait, does not show when sound is off or muted, and goes away
+# when sound starts late (see that file).
 #
 # Every check runs at the same time as the others, as a job of its own (each in
 # a process group of its own, so that cleanup can stop what it started): the
@@ -565,23 +566,28 @@ mkdir -p "$WORK/site/app"
 for file in pcm-player.min.js unmute.min.js; do
     docker cp -q "$CONTAINER:/opt/noVNC/app/$file" "$WORK/site/app/"
 done
-# The overlay below replaces the image's cursor.js, and the firefox service also mounts
-# config/novnc/ui.js over the image's app/ui.js and config/firefox-services/kill over its
-# /etc/services.d/app/kill (the throwaway containers above get those mounts too), which would
-# hide any change a new image made to them: first check that the image's files (the ones
-# tests/image_overlays.py lists) are still the ones each NAME.patch was made from, and that
-# each overlay is its file plus its patch (config/cursors/README.md).
+# The firefox service mounts config/novnc/ui.js over the image's app/ui.js and
+# config/firefox-services/kill over its /etc/services.d/app/kill (the throwaway containers
+# above get those mounts too), which would hide any change a new image made to them: first
+# check that the image's files (the ones tests/image_overlays.py lists) are still the ones
+# each NAME.patch was made from, and that each overlay is its file plus its patch
+# (config/firefox-services/README.md).
 OVERLAID=$(python3 -I "$REPO/tests/image_overlays.py" --paths)
 while IFS= read -r path; do
     mkdir -p "$WORK/image-root$(dirname "$path")"
     docker cp -q "$CONTAINER:$path" "$WORK/image-root$path"
 done <<<"$OVERLAID"
 python3 -I "$REPO/tests/image_overlays.py" "$WORK/image-root"
-for file in cursor.js cursor-keyword.js core-glyphs.js; do
-    cp "$REPO/config/novnc/$file" "$WORK/site/core/util/$file"
-done
+# The cursor harness runs the image's own core/util/cursor.js and cursor-keyword.js (copied
+# with core/ above) on the image's own cursor theme, which XCURSOR_THEME must name.
+docker cp -q "$CONTAINER:/opt/base/share/icons/viewer-cursor" "$WORK/theme"
+docker cp -q "$CONTAINER:/etc/cont-env.d/XCURSOR_THEME" "$WORK/xcursor-theme"
+if [[ "$(cat "$WORK/xcursor-theme")" != viewer-cursor ]]; then
+    echo "FAIL  the image's XCURSOR_THEME is '$(cat "$WORK/xcursor-theme")', not viewer-cursor"
+    exit 1
+fi
 cp "$BROWSER_DIR/harness.html" "$BROWSER_DIR/audio-harness.html" "$WORK/site/"
-node "$BROWSER_DIR/make-cases.mjs" "$WORK/site/cases.js"
+node "$BROWSER_DIR/make-cases.mjs" "$WORK/theme" "$WORK/site/cases.js"
 # The harness reports how many cases it checked; a run passes only if that is
 # every generated case and none failed.
 EXPECTED=$(node -e '
@@ -595,7 +601,7 @@ fi
 
 # The audio harness's cases (audio-harness.html), and the title at which it waits
 # for a click.
-AUDIO_CASES=6
+AUDIO_CASES=7
 AUDIO_CLICK_TITLE="audio harness: click to start"
 
 # result_ok RESULT COUNT: exits 0 if the harness result (JSON) checked all COUNT

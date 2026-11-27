@@ -2,11 +2,10 @@
 """Check that each overlay is the firefox image's file plus its patch, and each addition fits.
 
 The firefox service mounts patched copies of some of its image's files over the image's own
-("overlays"): config/novnc/cursor.js over /opt/noVNC/core/util/cursor.js, config/novnc/ui.js
-over /opt/noVNC/app/ui.js, and config/firefox-services/kill over /etc/services.d/app/kill. A new
-image's version of any of them would be hidden, with its fixes. For each overlay NAME, in its
-repo directory, NAME.upstream.sha256 records the checksum of the image file the overlay was made
-from, and NAME.patch the change (`diff -u` output).
+("overlays"): config/novnc/ui.js over /opt/noVNC/app/ui.js, and config/firefox-services/kill
+over /etc/services.d/app/kill. A new image's version of either would be hidden, with its fixes.
+For each overlay NAME, in its repo directory, NAME.upstream.sha256 records the checksum of the
+image file the overlay was made from, and NAME.patch the change (`diff -u` output).
 
 It also mounts files of the repo's own as new files in an image directory ("additions"):
 config/firefox-services/xrdb-sync at /etc/services.d/xrdb/sync, the `sync` flag of the image's
@@ -25,9 +24,9 @@ strictly: every hunk must match exactly where it says, with no offset and no fuz
 `patch`). With --paths, it prints the image paths to copy out, one per line, for the scripts
 that copy them out of the image: each directory of COPIED_DIRS, and each overlay's file that is
 not in one of them. The unit tests (tests/test_image_overlays.py) check the overlays without the
-image's files, by taking each patch back out of its overlay. config/cursors/README.md says how
-to update the three files of an overlay, and what to do when the image's directory for an
-addition changed.
+image's files, by taking each patch back out of its overlay. config/firefox-services/README.md
+says how to update the three files of an overlay, and what to do when the image's directory for
+an addition changed.
 
 Usage: python3 -I tests/image_overlays.py IMAGE_ROOT
        python3 -I tests/image_overlays.py --paths
@@ -41,7 +40,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-README = "config/cursors/README.md"
+README = "config/firefox-services/README.md"
 HUNK_HEADER = re.compile(rb"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?\n\Z")
 
 
@@ -80,7 +79,6 @@ class Overlay(NamedTuple):
 
 
 OVERLAYS = (
-    Overlay("config/novnc", "cursor.js", "/opt/noVNC", "core/util/cursor.js"),
     Overlay("config/novnc", "ui.js", "/opt/noVNC", "app/ui.js"),
     Overlay("config/firefox-services", "kill", "/etc/services.d/app", "kill"),
 )

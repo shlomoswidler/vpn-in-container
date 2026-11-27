@@ -5,8 +5,9 @@
 // AudioContext's destination (a splitter and one analyser per channel) and records the
 // web UI's WebSockets, so the test sees what would reach the speakers.
 //
-// First use: before any gesture the web UI opens no audio stream and its AudioContext is
-// suspended; a click on the side panel's handle leaves audio off (the volume starts at 0);
+// First use: before any gesture the web UI opens no audio stream and creates no AudioContext
+// (its player creates one only when sound is turned on); a click on the side panel's handle
+// leaves audio off (the volume starts at 0);
 // a click on the speaker icon turns it on (saved in localStorage, the stream open, the
 // context running, the volume at 90 %); a click on the remote
 // page, through the VNC canvas, starts the tone, which must come out on the right channels
@@ -19,7 +20,10 @@
 // With no click in the tab, audio must come back on (the stream open, the speaker icon on) and
 // the tone, started this time from inside the container (xdotool), must play again. Muted:
 // after the speaker icon mutes audio that it turned on, a restart and reconnect must leave it
-// off, and the tone must stay silent.
+// off, and the tone must stay silent. Both are the image's own web UI's doing (ui.js's
+// connectFinished turns sound back on after a reconnect unless the volume is at 0, since
+// jlesage/docker-baseimage-gui v4.15.0); the repository's ui.js overlay adds only the warning
+// below.
 //
 // Whenever sound works, the web UI's warning that sound did not start (config/novnc/ui.js,
 // checkAudioStarted) must not show: a recorder in the page notes every time it does, and each
@@ -68,6 +72,16 @@ function tapAudio() {
     const sockets = [];
     window.__audioTaps = taps;
     window.__sockets = sockets;
+    // Every AudioContext the page creates, whether or not anything in it reaches the speakers.
+    const created = [];
+    window.__contextsCreated = created;
+    const NativeAudioContext = window.AudioContext;
+    window.AudioContext = class extends NativeAudioContext {
+        constructor(...args) {
+            super(...args);
+            created.push(this);
+        }
+    };
     // Every change of the web UI's sound-start warning (config/novnc/ui.js, checkAudioStarted)
     // showing or going away: {t (performance.now()), shown}.
     const WARNING = 'Sound did not start. Reload the page, then click in it.';
@@ -182,6 +196,7 @@ const STATE = `(() => ({
     audioSockets: window.__sockets.filter(s => s.url.endsWith('/${AUDIO_PATH}'))
         .map(s => ({ url: s.url, readyState: s.socket.readyState, bytes: s.bytes })),
     contexts: window.__audioTaps.map(t => t.ctx.state),
+    created: window.__contextsCreated.map(c => c.state),
     enabled: localStorage.getItem('audio_enabled'),
     volume: document.getElementById('noVNC_setting_audio_volume').value,
     icon: document.getElementById('noVNC_audio_button_icon').className,
@@ -452,8 +467,10 @@ async function reconnectPart(session) {
     record('audio controls shown', await session.evaluate(
         '!document.getElementById("noVNC_audio_section").classList.contains("noVNC_hidden")'), {});
     let state = await session.evaluate(STATE);
+    // The web UI's player creates its AudioContext when sound is first turned on (its
+    // start()), so before a gesture there is none at all, let alone one playing.
     record('first use: no audio stream before a gesture', state.audioSockets.length === 0 &&
-        state.contexts.length === 1 && state.contexts[0] === 'suspended', state);
+        state.created.length === 0 && state.contexts.length === 0, state);
     // The first run shows the side panel for 2 s: start from it closed.
     await panelSettled(session, false);
     // That first click (on the handle) is a gesture, but on first use the volume is 0, so
@@ -490,9 +507,10 @@ async function reconnectPart(session) {
     // Returning user: the same profile, so localStorage keeps audio_enabled.
     await connected(session);
     state = await session.evaluate(STATE);
+    // Sound is saved as on, but the reloaded page turns it on only at the first gesture.
     record('returning: no audio stream before a gesture', state.enabled === '1' &&
-        state.audioSockets.length === 0 && state.contexts.length === 1 &&
-        state.contexts[0] === 'suspended', state);
+        state.audioSockets.length === 0 && state.created.length === 0 &&
+        state.contexts.length === 0, state);
     // Any first click turns it back on: here the side panel's handle (a click on the
     // canvas would also reach the remote page).
     const returningClick = await pageNow(session);

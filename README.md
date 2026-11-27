@@ -154,8 +154,8 @@ docker compose stop
   Browsing](#private-browsing-firefox_private_browsing) below. Off by default.
 - **WebRTC shows only the VPN's address:** web pages, video calls included, never see the
   container's own network addresses (the `FF_PREF_WEBRTC_*` entries in `docker-compose.yml`).
-- **Your own mouse cursors:** the web UI shows your computer's native cursors
-  (see [config/cursors/README.md](config/cursors/README.md)).
+- **Your own mouse cursors:** the web UI shows your computer's native cursors (a feature of
+  the image's web UI since jlesage/docker-baseimage-gui v4.15.0).
 - **One window of each kind, all full size:** every Firefox window is maximized over the whole
   display (Openbox, the container's window manager, does that for every Firefox window), and
   Firefox keeps at most one normal window and one private window, since the container has no
@@ -254,27 +254,31 @@ Sound from Firefox in the container plays in the browser tab that shows the web 
    or tap in the web UI. Keystrokes don't count.
 3. **After a reconnect, nothing:** when the container restarts (Autoheal restarting Gluetun
    restarts Firefox with it) and the open tab reconnects, sound comes back on by itself, or
-   stays off if you had muted it. The image's web UI leaves it off until you click the
-   speaker icon again; `config/novnc/ui.js` (the image's `app/ui.js` plus `ui.js.patch`,
-   mounted over it) fixes that.
+   stays off if you had muted it (the image's web UI does this itself).
    If sound is on but your browser has not started it 5 seconds later (Firefox sometimes
    never does until the page is reloaded), the web UI shows "Sound did not start. Reload the
-   page, then click in it." and takes the message back if sound starts after all.
+   page, then click in it." and takes the message back if sound starts after all. That
+   warning is the repository's own: `config/novnc/ui.js` (the image's `app/ui.js` plus
+   `ui.js.patch`, mounted over it) adds it.
 4. **Sites in the container:** Firefox there keeps its default autoplay setting (block
    audible autoplay): a site plays sound once you click in it, on a play button for
    example. Your clicks reach Firefox as real input, so nothing else is needed.
 
-The stream is raw 44.1 kHz stereo, about 1.4 Mbit/s, sent while sound is on (silence
-included), over the same loopback-only port 5800. Everyone viewing the web UI hears the same
-sound.
+The stream is 48 kHz 16-bit stereo, about 1.5 Mbit/s while something plays; silence is sent
+as short records that only say how long it lasts (450 bytes/s). It goes over the same
+loopback-only port 5800 while sound is on. Everyone viewing the web UI hears the same sound.
+The first time sound is turned on after the container starts, the first sound arrives about
+2 seconds later (measured: 2.01 s in each of 4 runs; about 1 s with the image's v26.11.1).
 
 Firefox plays Web Audio and WebRTC sound (a page's sound effects, a video call's voices)
 with a bigger output buffer than its default: `FF_PREF_AUDIO_OUTPUT_BUFFER`
 (`media.cubeb_latency_mtg_frames=4096`) in `docker-compose.yml`, so Firefox asks PulseAudio
-for 185.76 ms instead of 49.98 ms. With the default, a busy host (all CPUs loaded) made
-Firefox's stream run dry, and each time whole 10 ms blocks of that sound were left out of
-what the web UI plays (measured: 0 such underruns in 39 loaded test runs with the bigger
-buffer, frequent ones without it). The cost is about 136 ms more delay for that sound.
+for 170.67 ms instead of 50.00 ms (at 48 kHz, PulseAudio's rate once the web UI has turned
+sound on; 185.76 ms instead of 49.98 ms at 44.1 kHz, its rate before that). With the default,
+a busy host (all CPUs loaded) made Firefox's stream run dry, and each time a stretch of that
+sound was left out of what the web UI plays (measured under load: 3 such underruns in 12 test
+runs with the bigger buffer, 38 in 12 runs without it). The cost is about 121 ms more delay
+for that sound (136 ms at 44.1 kHz).
 
 Why the container's Firefox does not allow sites to autoplay sound
 (`media.autoplay.default` stays at Firefox's default, 1: block audible autoplay): with it
@@ -289,10 +293,13 @@ What is tested automatically (see [Automated Tests](#automated-tests)), and what
 
 - `tests/e2e/run.sh` scenario 9: in a throwaway container hardened like the service, a page's
   1000 Hz (left) and 1500 Hz (right) tone, started by a click, reaches PulseAudio, the
-  recorder and the web UI's WebSocket unchanged, at the right rate and in whole samples,
-  with silence before the click and after the tone stops.
+  recorder and the web UI's WebSocket unchanged, in the recorder's format, at the right rate
+  and with no part of it sent as silence, with silence before the click and after the tone
+  stops.
 - `tests/browser/run.sh`, in headless Chrome and Firefox: the image's audio player (blocked
-  before a gesture, then decoding the stream on the right channels at the set volume); and
+  before a gesture, then decoding the stream on the right channels at the set volume however
+  it is cut into messages, refusing a stream without its header, and playing a gap as
+  silence of its length); and
   the whole path through the real web UI of such a container, measured at the web UI's own
   audio output: no sound before a gesture, the speaker icon on first use, the first click
   on a later visit, and the tone from the container's page; then, with no click, sound
@@ -496,14 +503,14 @@ tests/e2e/run.sh       # Firefox in throwaway containers: cursors, single window
                        # on and off (and switching), downloads, WebRTC, sound to the web UI's
                        # audio stream, no telemetry with the service's policies; its
                        # scenarios run in groups at the same time (the long ones,
-                       # 1, 5, 6 and 10, as shards: 1a-1c, 5a-5e, 6m 6s, 10a-10i,
-                       # each in containers of its own), and `tests/e2e/run.sh 7 8`
+                       # 1, 5, 6, 10 and 13, as shards: 1a-1c, 5a-5e, 6m 6s, 10a-10i,
+                       # 13a-13c, each in containers of its own), and `tests/e2e/run.sh 7 8`
                        # runs only scenarios 7 and 8 (`... 5` all of 5's shards,
                        # `... 10c` one)
-tests/browser/run.sh   # the web UI in headless Chrome and Firefox: the patched noVNC cursor,
-                       # the audio player, and sound through the real web UI of throwaway
-                       # containers, also across a restart of one with sound on and of one
-                       # with it muted; Ctrl+` through the web UI switching such a
+tests/browser/run.sh   # the web UI in headless Chrome and Firefox: the image's noVNC cursor
+                       # (native cursors), the audio player, and sound through the real web
+                       # UI of throwaway containers, also across a restart of one with sound
+                       # on and of one with it muted; Ctrl+` through the web UI switching such a
                        # container's Firefox windows; its checks run at the same time. The
                        # browsers reach only loopback: anything else goes to a proxy at a
                        # closed port
@@ -748,10 +755,6 @@ vpn-in-container/
 ├── config/
 │   ├── autoheal-proxy/
 │   │   └── haproxy.cfg     # Docker API allowlist for Autoheal (list, restart by ID)
-│   ├── cursors/
-│   │   ├── README.md       # How native cursors work; upgrading the image
-│   │   ├── generate_native_theme.py  # Generates native-css/
-│   │   └── native-css/     # Marker cursor theme (shows your OS's native cursors)
 │   ├── gluetun/            # Gluetun's server list, servers.json (gitignored)
 │   ├── firefox/            # Browser profile (gitignored)
 │   ├── firefox-autoconfig/
@@ -763,38 +766,38 @@ vpn-in-container/
 │   ├── firefox-profile/
 │   │   └── customKeys.json # Clears the new-window, reopen-window and stock Quit shortcuts
 │   ├── firefox-services/
+│   │   ├── README.md       # The image's patched and added files; upgrading the image
 │   │   ├── kill            # Patched shutdown script: quits Firefox with Ctrl+Alt+Shift+Q
 │   │   ├── kill.patch, kill.upstream.sha256  # How kill differs from the image's
 │   │   └── xrdb-sync       # The image's xrdb service finishes before Firefox starts
 │   ├── firefox-init.d/
-│   │   ├── 54-firefox-private-browsing.sh  # Refuses a FIREFOX_PRIVATE_BROWSING but true/false
-│   │   ├── 57-openbox-no-keepborder.sh  # Removes the 1px top border (unthemed cursor strip)
-│   │   └── 58-openbox-no-alt-drag.sh    # Removes Openbox's Alt+drag move/resize bindings
+│   │   └── 54-firefox-private-browsing.sh  # Refuses a FIREFOX_PRIVATE_BROWSING but true/false
 │   ├── firefox-policies/
 │   │   └── policies.json   # Installs Torrent Control, allowed in private windows; no telemetry,
 │   │                       # studies or rollouts
 │   ├── novnc/
-│   │   ├── cursor.js       # Patched noVNC cursor: shows native cursors
-│   │   ├── ui.js           # Patched web UI: sound comes back after a reconnect
-│   │   ├── *.patch, *.upstream.sha256  # How cursor.js and ui.js differ from the image's
-│   │   ├── cursor-keyword.js  # Recognizes marker cursors and Openbox's core glyphs
-│   │   ├── core-glyphs.js  # Openbox's 11 core glyphs as the VNC server sends them
-│   │   └── core-glyphs/capture.sh  # Regenerates core-glyphs.js from the pinned image
+│   │   ├── ui.js           # Patched web UI: the "Sound did not start" warning
+│   │   └── ui.js.patch, ui.js.upstream.sha256  # How ui.js differs from the image's
 │   ├── qbittorrent/        # Torrent client config (gitignored)
 │   └── qbittorrent-init.d/
 │       └── 10-configure-qbittorrent.sh  # Auto-configures qBittorrent settings
 ├── tests/
-│   ├── cursor-keyword.test.mjs        # node --test tests/
-│   ├── browser-launch.test.mjs        # The test browsers' loopback-only proxy settings
-│   ├── test_generate_native_theme.py  # python3 -m unittest discover -s tests
-│   ├── test_make_core_glyph_table.py
+│   ├── browser-launch.test.mjs  # node --test tests/: the test browsers' loopback-only proxy
+│   ├── viewer-cursor-tools.test.mjs  # The cursor theme check, decode.mjs and make-cases.mjs
+│   ├── test_*.py           # python3 -m unittest discover -s tests
 │   ├── image_overlays.py   # Checks each patched file is the image's file plus its patch,
 │   │                       # and that the image's xrdb service still takes xrdb-sync
+│   ├── openbox_guard.py    # Checks the image's Openbox config: no top border, no Alt+drag
+│   ├── fixtures/viewer-cursor-theme.mjs  # The image's cursor theme: each file's CSS keyword
+│   ├── e2e/theme-check.mjs # Checks the image's cursor theme with the image's own decoder
+│   ├── e2e/rfb_cursor_probe.py, e2e/rfb_still_probe.py  # VNC clients that read cursors
+│   ├── e2e/cursor_checks.py  # No cursor name row reaches a client that did not ask for it
 │   ├── e2e/run.sh          # Real Firefox in throwaway containers: cursors, windows, sound (Docker)
 │   ├── stack/run.sh        # Running stack: VPN, kill switch, ports, qBittorrent, Autoheal
 │   ├── qbittorrent/download.sh  # Isolated real download test for the qBittorrent image
 │   ├── qbittorrent/fresh-install.sh  # The init script on an empty /config (watch folder)
-│   └── browser/run.sh      # Patched noVNC, the audio player and Ctrl+` in headless Chrome and Firefox
+│   └── browser/run.sh      # The image's noVNC cursor, the audio player and Ctrl+` in headless
+│                           # Chrome and Firefox
 
 ~/Downloads/vpn-in-container/           # Host downloads directory (DOWNLOADS_PATH in .env)
 ├── downloads/              # Firefox downloads + .torrent file handoff

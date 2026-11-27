@@ -1,29 +1,46 @@
 #!/usr/bin/env bash
-# End-to-end test of the native cursor integration, server side.
+# End-to-end tests of the firefox service: native cursors in the web UI, prefs,
+# Openbox, the single window, private browsing, downloads, WebRTC, sound and
+# policies (each scenario below).
 #
-# Starts a throwaway container from the firefox service's image with the
-# service's browser settings (XCURSOR_*, display and FF_PREF_* env vars, plus every
-# read-only mount under /usr/share/icons, /opt/noVNC and /etc/cont-init.d),
-# taken from `docker compose config` so the test follows docker-compose.yml.
-# The container has no network. Firefox opens cursor-page.html in kiosk mode;
-# for each cell the VNC probe moves the pointer there and reads the cursor the
-# VNC server sends, and decode.mjs classifies it with the noVNC decoder. It also
-# checks that every FF_PREF_* entry in docker-compose.yml reached prefs.js.
-# It runs as three shards, each in a container of its own (the cells do not
-# depend on each other): 1a checks the prefs, the window's position and cells
-# 0-12, 1b cells 13-25, 1c cells 26-37.
+# Starts throwaway containers from the firefox service's image with the
+# service's browser settings (display, WEB_AUDIO and FF_PREF_* env vars, plus
+# every read-only mount under /opt/noVNC, /etc/cont-init.d, /etc/services.d and
+# the Firefox profile and install directories) and hardening, taken from
+# `docker compose config` so the test follows docker-compose.yml. The
+# containers have no network.
 #
-# Scenario 2 removes two names from a copy of the theme to check that missing
-# names fall back as documented in config/cursors/README.md.
+# Before any container starts, it checks the image's own files the service
+# relies on: the patched files (tests/image_overlays.py), and the cursor theme
+# the image names in XCURSOR_THEME (viewer-cursor), each file of which must
+# name its CSS cursor keyword in its picture's last row, read with the image's
+# own noVNC decoder (theme-check.mjs). The service must not set XCURSOR_* or
+# mount anything over the image's cursor themes: the image's theme is what the
+# scenarios test.
+#
+# Scenario 1: Firefox opens cursor-page.html in kiosk mode; for each cell the
+# VNC probe, a client that asks for cursor names as the image's noVNC does
+# (pseudo-encoding -524289), moves the pointer there and reads the cursor the
+# VNC server sends, and decode.mjs classifies it with the image's noVNC decoder
+# (core/util/cursor-keyword.js). It also checks that every FF_PREF_* entry in
+# docker-compose.yml reached prefs.js, and the image's Openbox configuration
+# (tests/openbox_guard.py on the running container's rc.xml: no top border, no
+# Alt+drag bindings). It runs as three shards, each in a container of its own
+# (the cells do not depend on each other): 1a checks the prefs, Openbox, the
+# window's position and cells 0-12, 1b cells 13-25, 1c cells 26-37.
 #
 # Scenario 3 opens a normal (non-kiosk) window and drags empty tab-strip and
 # toolbar space, and Alt+drags inside the page, while the button is held. None
-# of these may start an Openbox move or resize, which would show Openbox's
-# 1-bit cursors (and Alt+Right drag would unmaximize Firefox).
+# of these may start an Openbox move or resize (userChrome.css turns window
+# dragging off; the image's own Openbox configuration has no Alt+drag
+# bindings): the cursor stays "default", and the window stays maximized (an
+# Alt+Right drag used to unmaximize Firefox).
 #
 # Scenario 4 opens the Library window, which Openbox decorates, and checks that
-# its title bar, edges and title-bar drag show Openbox core glyphs the patched
-# noVNC recognizes (config/novnc/core-glyphs.js).
+# its title bar, edges, corners and title-bar drag show the names Openbox asks
+# the theme for (default, ns-resize, ew-resize, nesw-resize, nwse-resize,
+# move), and that a client that does not ask for names gets the same pictures
+# without the name row.
 #
 # Scenario 5 checks that Firefox stays one maximized window: tab drags out of the
 # strip, new-window shortcuts, Ctrl+Shift+P, a Shift+clicked link, pop-ups
@@ -74,9 +91,10 @@
 # 1500 Hz on the right after a click. It checks each hop: PulseAudio, the
 # recorder and nginx's /websockify-audio are set up, the web UI is told audio
 # is supported, Firefox holds a PulseAudio connection, the recorder's socket
-# carries the tone, and the WebSocket the web UI reads carries it at the right
-# rate in whole samples (ws_audio_probe.py), with silence before the click and
-# after the tone stops.
+# carries the tone, and the WebSocket the web UI reads carries it in the
+# recorder's framed format (48 kHz s16le stereo records) at the right rate, with
+# no part of its last second sent as a gap (ws_audio_probe.py), and silence
+# before the click and after the tone stops.
 #
 # Scenario 10 checks private browsing off: the indicator is not shown, the
 # cookie and history are kept across a restart on the same /config, private
@@ -109,6 +127,18 @@
 # clean quit archives no telemetry pings in the profile, while without them the
 # same quit archives some.
 #
+# Scenario 13 checks that a viewer never sees a cursor's name row drawn as
+# pixels, whatever its client: 13a, on cursor-page.html (kiosk), reads cells as
+# a client that asks for names, as one that does not (the same picture without
+# the row), and as one with no cursor encoding at all, which gets the cursor
+# drawn into the screen: no row there, and the picture is the plain one at the
+# pointer. 13b and 13c move the pointer on the server side (xdotool, as a
+# pointer warp or a second viewer would) while a client that asks for names
+# sends no pointer event: the server then draws the cursor into the screen
+# itself, and no row may be drawn there; 13b over the page's cells (where the
+# drawn cursor must also be the plain picture at the pointer), 13c over the
+# frame of the Library window Openbox decorates.
+#
 # Usage: tests/e2e/run.sh [SCENARIO...]   (needs docker, python3 and node on the host)
 #
 # Without arguments, every scenario runs, in the groups SCENARIO_GROUPS lists,
@@ -129,7 +159,7 @@ E2E_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$E2E_DIR/../.." && pwd)
 SELF="$E2E_DIR/$(basename "$0")"
 # The scenario ids: a shard of a scenario is its number and a letter.
-ALL_SCENARIOS="1a 1b 1c 2 3 4 5a 5b 5c 5d 5e 6m 6s 7 8 9 10a 10b 10c 10d 10e 10f 10g 10h 10i 11 12"
+ALL_SCENARIOS="1a 1b 1c 3 4 5a 5b 5c 5d 5e 6m 6s 7 8 9 10a 10b 10c 10d 10e 10f 10g 10h 10i 11 12 13a 13b 13c"
 # The groups a run without arguments starts, one process each, all at the same
 # time, so the run takes as long as its longest group: each group of more than
 # one scenario holds short ones that run one after another. Each group must
@@ -138,14 +168,17 @@ ALL_SCENARIOS="1a 1b 1c 2 3 4 5a 5b 5c 5d 5e 6m 6s 7 8 9 10a 10b 10c 10d 10e 10f
 # CPUs, 31 GB), with other work keeping the load average at 27-46, in seconds,
 # the range in three runs of all the groups at once (48-54 s for the whole
 # run), then in four runs of tests/run-all.sh, which runs every suite at once
-# (59-67 s for e2e): 1a 39-44, 47-53; 1b 41-42, 47-52; 1c 35-40, 47-50; 2 7 8
-# 47-51, 56-61; 3 4 44-45, 52-58; 5a 41-43, 50-53; 5b 36-41, 45-54; 5c 35-39,
-# 46-51; 5d 35-37, 41-46; 5e 38-42, 47-54; 6m 46-53, 57-65; 6s 29-34, 44-49;
-# 9 11 30-33, 37-45; 12 24-25, 30-36; 10a 33-38, 45-51; 10b 46-47, 55-60; 10c
-# 41-45, 50-56; 10d 41-44, 49-56; 10e 38-39, 47-52; 10f 41-45, 51-57; 10g
-# 30-35, 45-50; 10h 28-31, 32-41; 10i 26-29, 37-40.
-SCENARIO_GROUPS=("1a" "1b" "1c" "2 7 8" "3 4" "5a" "5b" "5c" "5d" "5e" "6m" "6s" "9 11" "12"
-    "10a" "10b" "10c" "10d" "10e" "10f" "10g" "10h" "10i")
+# (59-67 s for e2e): 1a 39-44, 47-53; 1b 41-42, 47-52; 1c 35-40, 47-50; 5a
+# 41-43, 50-53; 5b 36-41, 45-54; 5c 35-39, 46-51; 5d 35-37, 41-46; 5e 38-42,
+# 47-54; 6m 46-53, 57-65; 6s 29-34, 44-49; 9 11 30-33, 37-45; 12 24-25, 30-36;
+# 10a 33-38, 45-51; 10b 46-47, 55-60; 10c 41-45, 50-56; 10d 41-44, 49-56; 10e
+# 38-39, 47-52; 10f 41-45, 51-57; 10g 30-35, 45-50; 10h 28-31, 32-41; 10i
+# 26-29, 37-40. The groups changed since (7 8 without scenario 2; 3 4 with
+# scenario 4's plain-client reads) or added (13a-13c), in one run of all the
+# groups at once on jlesage/firefox v26.11.3 (63 s for the whole run; the load
+# was not recorded): 7 8 29; 3 4 63; 13a 54; 13b 46; 13c 40.
+SCENARIO_GROUPS=("1a" "1b" "1c" "7 8" "3 4" "5a" "5b" "5c" "5d" "5e" "6m" "6s" "9 11" "12"
+    "10a" "10b" "10c" "10d" "10e" "10f" "10g" "10h" "10i" "13a" "13b" "13c")
 # The scenarios this run runs, as " N N ... ", in ALL_SCENARIOS order; empty
 # for a run of all the groups. An argument is a scenario id, or the number of a
 # scenario that runs as shards, which selects every shard of it.
@@ -158,7 +191,7 @@ for arg in "$@"; do
         fi
     done
     if [[ -z "$known" ]]; then
-        echo "unknown scenario: $arg (one of: $ALL_SCENARIOS; or 1, 5, 6, 10 for all their shards)" >&2
+        echo "unknown scenario: $arg (one of: $ALL_SCENARIOS; or 1, 5, 6, 10, 13 for all their shards)" >&2
         exit 2
     fi
 done
@@ -295,26 +328,57 @@ if [[ -z "$SETUP_DIR" ]]; then
         fi
     done
 fi
-NATIVE_CSS_SOURCE="$REPO/config/cursors/native-css"
-if [[ " ${SERVICE_ARGS[*]} " != *" $NATIVE_CSS_SOURCE:"* ]]; then
-    echo "FAIL: the firefox service does not mount $NATIVE_CSS_SOURCE" >&2
-    exit 1
-fi
+# The image's own cursor theme (viewer-cursor, which its /etc/cont-env.d names) and its
+# noVNC's cursor.js and cursor-keyword.js show the viewer's native cursors, and are what
+# the scenarios test: the service must not override the theme (XCURSOR_* variables, a
+# mount under a cursor theme directory) or mount anything over the image's noVNC files but
+# the overlays tests/image_overlays.py checks.
+OVERLAID=$(python3 -I "$REPO/tests/image_overlays.py" --paths)
+for ((i = 1; i < ${#SERVICE_ARGS[@]}; i++)); do
+    arg=${SERVICE_ARGS[$i]}
+    case "${SERVICE_ARGS[$((i - 1))]} $arg" in
+        "-e XCURSOR_"*)
+            echo "FAIL: the firefox service sets $arg, which overrides the image's cursor theme" >&2
+            exit 1
+            ;;
+        "-v "*:/usr/share/icons/* | "-v "*:/opt/base/share/icons/*)
+            echo "FAIL: the firefox service mounts $arg over the image's cursor themes" >&2
+            exit 1
+            ;;
+        "-v "*:/opt/noVNC/*)
+            target=${arg#*:/opt/noVNC/}
+            target=/opt/noVNC/${target%:ro}
+            if ! grep -qxF "$target" <<<"$OVERLAID"; then
+                echo "FAIL: the firefox service mounts $arg over the image's noVNC, and" \
+                    "tests/image_overlays.py does not check it" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
 
 # The firefox service mounts patched copies of some of the image's files over them (the
-# overlays tests/image_overlays.py lists: config/novnc/cursor.js and ui.js, and
-# config/firefox-services/kill), which would hide any change a new image made to them. The
-# image's own files (from a container that is created, never started, so no mount covers them)
-# must still be the ones each NAME.patch was made from (config/cursors/README.md).
+# overlays tests/image_overlays.py lists: config/novnc/ui.js and config/firefox-services/kill),
+# which would hide any change a new image made to them. The image's own files (from a
+# container that is created, never started, so no mount covers them) must still be the ones
+# each NAME.patch was made from (config/firefox-services/README.md). From the same container:
+# the image's noVNC decoder of cursor names (DECODER, which decode.mjs uses), and its cursor
+# theme, checked with that decoder (theme-check.mjs).
+DECODER="$WORK/cursor-keyword.js"
 if [[ -z "$SETUP_DIR" ]]; then
     docker create --name "$CONTAINER-overlays" "$IMAGE" >/dev/null
-    OVERLAID=$(python3 -I "$REPO/tests/image_overlays.py" --paths)
     while IFS= read -r path; do
         mkdir -p "$WORK/image-root$(dirname "$path")"
         docker cp -q "$CONTAINER-overlays:$path" "$WORK/image-root$path"
     done <<<"$OVERLAID"
+    docker cp -q "$CONTAINER-overlays:/opt/noVNC/core/util/cursor-keyword.js" "$DECODER"
+    docker cp -q "$CONTAINER-overlays:/opt/base/share/icons/viewer-cursor" "$WORK/viewer-cursor"
+    docker cp -q "$CONTAINER-overlays:/etc/cont-env.d/XCURSOR_THEME" "$WORK/xcursor-theme"
     docker rm -v "$CONTAINER-overlays" >/dev/null
     python3 -I "$REPO/tests/image_overlays.py" "$WORK/image-root"
+    node "$E2E_DIR/theme-check.mjs" "$DECODER" "$WORK/xcursor-theme" "$WORK/viewer-cursor"
+else
+    cp "$SETUP_DIR/cursor-keyword.js" "$DECODER"
 fi
 
 # The display size the firefox service asks for, as "WIDTHxHEIGHT".
@@ -363,18 +427,15 @@ probe() {
     docker exec "$PROBE_CONTAINER" python -I "/e2e/$script" "$@"
 }
 
-# Starts the test container with the native-css theme from THEME_DIR and waits
-# for the test page. Sets WINDOW to Firefox's X window id.
+# Starts the test container in kiosk mode on cursor-page.html and waits for the
+# test page. Sets WINDOW to Firefox's X window id.
 start_firefox() {
-    local theme_dir=$1 args=() arg deadline
-    for arg in "${SERVICE_ARGS[@]}"; do
-        args+=("${arg/#$NATIVE_CSS_SOURCE:/$theme_dir:}")
-    done
+    local deadline
     docker rm -f -v "$PROBE_CONTAINER" "$CONTAINER" >/dev/null 2>&1 || true
     rm -f "$PROBE_MARK"
     docker run -d --rm --name "$CONTAINER" --network none "${NO_DNS_ARGS[@]}" \
         --shm-size 1g \
-        "${args[@]}" \
+        "${SERVICE_ARGS[@]}" \
         -e FF_KIOSK=1 \
         -e FF_OPEN_URL=file:///e2e/cursor-page.html \
         -e FF_PREF_NO_DATA_BAR=datareporting.policy.dataSubmissionPolicyBypassNotification=true \
@@ -439,8 +500,37 @@ in_x() { docker exec -u 1000 -e DISPLAY=:0 "$CONTAINER" "$@"; }
 failures=0
 checks=0
 
+# decode PROBE_JSON RGBA_FILE: the cursor's classification by decode.mjs, with
+# the image's own decoder of cursor names: a CSS keyword, "partial-row",
+# "transparent" or "image:WxH".
+decode() { node "$E2E_DIR/decode.mjs" "$DECODER" "$1" "$2"; }
+# cursor_check MODE ARGS...: one verdict of cursor_checks.py (see there).
+cursor_check() { python3 -I "$E2E_DIR/cursor_checks.py" "$@"; }
+
+# Checks the image's Openbox configuration, as generated in the running test
+# container at its start (/var/run/openbox/rc.xml, on a tmpfs, which docker cp
+# does not see): no top border (keepBorder), no Frame mouse context and no
+# Alt+drag binding (tests/openbox_guard.py). Without them, the maximized
+# window's top row would show Openbox's border, and Alt+drags would move,
+# resize or unmaximize it.
+check_openbox() {
+    local reasons
+    checks=$((checks + 1))
+    if ! docker exec "$CONTAINER" cat /var/run/openbox/rc.xml >"$WORK/openbox-rc.xml"; then
+        echo "FAIL  openbox-config         /var/run/openbox/rc.xml could not be read"
+        failures=$((failures + 1))
+        return 0
+    fi
+    if reasons=$(python3 -I "$REPO/tests/openbox_guard.py" "$WORK/openbox-rc.xml"); then
+        echo "ok    openbox-config         no top border, no Frame context, no Alt+drag binding"
+    else
+        echo "FAIL  openbox-config         ${reasons//$'\n'/; }"
+        failures=$((failures + 1))
+    fi
+}
+
 # Hovers page cell INDEX and checks the cursor's classification equals
-# EXPECTED. "image:any" accepts an ordinary image of any size.
+# EXPECTED.
 check_cell() {
     local index=$1 expected=$2 column row x y summary actual
     need_probe
@@ -450,9 +540,8 @@ check_cell() {
     x=$((column * CELL_W + CELL_W / 2))
     y=$((row * CELL_H + CELL_H / 2))
     summary=$(probe rfb_cursor_probe.py 127.0.0.1 5900 "$x" "$y" "/out/cell$index")
-    actual=$(node "$E2E_DIR/decode.mjs" "$summary" "$WORK/cell$index.rgba")
-    if [[ "$actual" == "$expected" ]] ||
-        [[ "$expected" == "image:any" && "$actual" == image:* ]]; then
+    actual=$(decode "$summary" "$WORK/cell$index.rgba")
+    if [[ "$actual" == "$expected" ]]; then
         printf 'ok    %-14s (%4d,%4d)\n' "$actual" "$x" "$y"
     else
         printf 'FAIL  expected %-14s got %-14s (%4d,%4d) %s\n' \
@@ -543,9 +632,10 @@ check_cells() {
 # X display has one pointer, so the cells of one container are read one after
 # another.
 scenario_1a() {
-    echo "== scenario 1a: the theme as committed (prefs, window position, cells 0-12)"
-    start_firefox "$NATIVE_CSS_SOURCE"
+    echo "== scenario 1a: the image's cursor names (prefs, Openbox, window position, cells 0-12)"
+    start_firefox
     check_prefs
+    check_openbox
     checks=$((checks + 1))
     geometry=$(in_x xdotool getwindowgeometry "$WINDOW" | tr -s ' ' | tr '\n' ' ')
     if [[ "$geometry" == *"Position: 0,0 "* ]]; then
@@ -557,32 +647,14 @@ scenario_1a() {
     check_cells 0 12
 }
 scenario_1b() {
-    echo "== scenario 1b: the theme as committed (cells 13-25)"
-    start_firefox "$NATIVE_CSS_SOURCE"
+    echo "== scenario 1b: the image's cursor names (cells 13-25)"
+    start_firefox
     check_cells 13 25
 }
 scenario_1c() {
-    echo "== scenario 1c: the theme as committed (cells 26-$((${#EXPECTED[@]} - 1)))"
-    start_firefox "$NATIVE_CSS_SOURCE"
+    echo "== scenario 1c: the image's cursor names (cells 26-$((${#EXPECTED[@]} - 1)))"
+    start_firefox
     check_cells 26 $((${#EXPECTED[@]} - 1))
-}
-
-# Names the theme lacks: GDK tries a legacy name, then left_ptr. "help" has no
-# usable legacy name, so it should end at left_ptr, the "default" marker.
-# "crosshair" is also a core cursor font glyph, so it should become that 1-bit
-# image. "text" stays in the theme as a control. It is read first: the probe
-# reports the cursor once it has not changed for 1.5 s, so if Firefox changed
-# it later than that, the read would show the cursor of the pointer's previous
-# place. Right after the start that is likely "default", which cell 2 expects;
-# after cell 8 it is "text".
-scenario_2() {
-    echo "== scenario 2: theme without help and crosshair (fallback behavior)"
-    cp -R "$NATIVE_CSS_SOURCE" "$WORK/reduced-theme"
-    rm "$WORK/reduced-theme/cursors/help" "$WORK/reduced-theme/cursors/crosshair"
-    start_firefox "$WORK/reduced-theme"
-    check_cell 8 "text"      # cursor: text
-    check_cell 2 "default"   # cursor: help
-    check_cell 7 "image:any" # cursor: crosshair
 }
 
 # Starts a normal Firefox window (not kiosk), so the tab strip and toolbar
@@ -656,7 +728,7 @@ check_drag() {
     fi
     in_x xdotool key Escape # closes the context menu a right-button drag opens
     sleep 0.5
-    actual=$(node "$E2E_DIR/decode.mjs" "$summary" "$WORK/$label.rgba")
+    actual=$(decode "$summary" "$WORK/$label.rgba")
     geometry=$(in_x xdotool getwindowgeometry "$WINDOW" | tr -s ' ' | tr '\n' ' ')
     if [[ "$actual" == "$expected" &&
         "$geometry" == *"Position: 0,0 "*"Geometry: $(display_size) "* ]]; then
@@ -687,28 +759,118 @@ scenario_3() {
         $((mid_x + 240)) $((mid_y + 60)) default
 }
 
-# Hovers (X,Y) and checks the cursor's classification equals EXPECTED.
-check_point() {
-    local label=$1 x=$2 y=$3 expected=$4 summary actual
+# check_both LABEL X Y EXPECTED [--nudge-y]: hovers (X,Y) as a client that asks
+# for cursor names (as the image's noVNC does) and as one that does not (a plain
+# client, PLAIN_SUMMARY afterwards, its picture in $WORK/LABEL-plain.rgba).
+# Checks that the first's cursor classifies as EXPECTED, that the plain client's
+# picture has no name row, and, for a named cursor, that it is the first's
+# picture without the row. --nudge-y: the probes nudge the pointer along y, not
+# x, to get a first real cursor (for a 1-pixel-wide target such as a window's
+# side border).
+check_both() {
+    local label=$1 x=$2 y=$3 expected=$4 nudge=() summary actual row same="n/a"
+    if [[ "${5:-}" == --nudge-y ]]; then
+        nudge=(--nudge-y)
+    fi
     need_probe
     checks=$((checks + 1))
-    summary=$(probe rfb_cursor_probe.py 127.0.0.1 5900 "$x" "$y" "/out/$label")
-    actual=$(node "$E2E_DIR/decode.mjs" "$summary" "$WORK/$label.rgba")
-    if [[ "$actual" == "$expected" ]]; then
-        printf 'ok    %-20s %-16s (%d,%d)\n' "$label" "$actual" "$x" "$y"
+    summary=$(probe rfb_cursor_probe.py ${nudge[@]+"${nudge[@]}"} 127.0.0.1 5900 "$x" "$y" \
+        "/out/$label")
+    PLAIN_SUMMARY=$(probe rfb_cursor_probe.py --plain ${nudge[@]+"${nudge[@]}"} 127.0.0.1 5900 \
+        "$x" "$y" "/out/$label-plain")
+    actual=$(decode "$summary" "$WORK/$label.rgba")
+    row=$(cursor_check row "$PLAIN_SUMMARY" "$WORK/$label-plain.rgba")
+    if [[ "$actual" != transparent && "$actual" != image:* && "$actual" != partial-row ]]; then
+        same=$(cursor_check compare "$summary" "$WORK/$label.rgba" \
+            "$PLAIN_SUMMARY" "$WORK/$label-plain.rgba")
+    fi
+    if [[ "$actual" == "$expected" && "$row" == no-row && ("$same" == same || "$same" == n/a) ]]; then
+        printf 'ok    %-22s %-14s (%d,%d) plain client: %s, %s\n' \
+            "$label" "$actual" "$x" "$y" "$row" "$same"
     else
-        printf 'FAIL  %-20s expected %-16s got %-16s (%d,%d) %s\n' \
-            "$label" "$expected" "$actual" "$x" "$y" "$summary"
+        printf 'FAIL  %-22s expected %-14s got %-14s (%d,%d) %s; plain client: %s, %s %s\n' \
+            "$label" "$expected" "$actual" "$x" "$y" "$summary" "$row" "$same" "$PLAIN_SUMMARY"
         failures=$((failures + 1))
     fi
 }
 
-# Openbox decorates secondary windows such as the Library, and its title bar,
-# edges and title-bar drag use Openbox's 1-bit core glyphs. The patched noVNC
-# must recognize each (decode.mjs reports "glyph:<keyword>"). Continues in the
-# scenario 3 container.
-scenario_4() {
-    echo "== scenario 4: Openbox's own cursors on a decorated window are recognized"
+# fb_check LABEL X Y: after check_both LABEL X Y (whose plain picture it uses),
+# reads the screen around (X,Y) as a client with no cursor encoding, into which
+# the server draws the cursor itself. Checks that no name row is drawn there,
+# and that what is drawn is the plain picture at the pointer, on the page's
+# white background.
+fb_check() {
+    local label=$1 x=$2 y=$3 info marker drawn
+    need_probe
+    checks=$((checks + 1))
+    info=$(probe rfb_cursor_probe.py --no-local-cursor 127.0.0.1 5900 "$x" "$y" "/out/$label-fb")
+    marker=$(cursor_check framebuffer "$info" "$WORK/$label-fb.fb")
+    drawn=$(cursor_check drawn "$info" "$WORK/$label-fb.fb" "$PLAIN_SUMMARY" \
+        "$WORK/$label-plain.rgba" "$x" "$y")
+    if [[ "$marker" == clean && "$drawn" == drawn-ok* ]]; then
+        printf 'ok    %-22s no cursor encoding: %s, %s\n' "$label" "$marker" "$drawn"
+    else
+        printf 'FAIL  %-22s no cursor encoding: %s; %s; plain %s\n' \
+            "$label" "$marker" "$drawn" "$PLAIN_SUMMARY"
+        failures=$((failures + 1))
+    fi
+}
+
+# How long rfb_still_probe.py reads, and when in that time the pointer moves.
+STILL_READ_S=4
+STILL_MOVE_AFTER_S=1.5
+# still_check LABEL FROM_X FROM_Y X Y [white]: with the pointer at
+# (FROM_X,FROM_Y), a client that asks for cursor names but sends no pointer
+# event reads the screen while xdotool moves the pointer to (X,Y) in the
+# container: a server-side move, as a pointer warp or a second viewer makes.
+# The server then draws the cursor into the screen itself. Checks that no name
+# row is drawn there; with "white" (the page's background), also that the drawn
+# cursor is the plain picture at the pointer.
+still_check() {
+    local label=$1 from_x=$2 from_y=$3 x=$4 y=$5 white=${6:-} pid summary info marker
+    local drawn="" plain ok=1
+    need_probe
+    checks=$((checks + 1))
+    in_x xdotool mousemove "$from_x" "$from_y"
+    sleep 1
+    probe rfb_still_probe.py 127.0.0.1 5900 "$x" "$y" "$STILL_READ_S" "/out/$label" \
+        >"$WORK/$label.json" &
+    pid=$!
+    sleep "$STILL_MOVE_AFTER_S"
+    in_x xdotool mousemove "$x" "$y"
+    if ! wait "$pid"; then
+        printf 'FAIL  %-22s server-side move: rfb_still_probe.py failed\n' "$label"
+        failures=$((failures + 1))
+        return 0
+    fi
+    summary=$(cat "$WORK/$label.json")
+    info=$(python3 -I -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1])["fb"]))' \
+        "$summary")
+    marker=$(cursor_check framebuffer "$info" "$WORK/$label.fb")
+    [[ "$marker" == clean ]] || ok=0
+    if [[ -n "$white" ]]; then
+        plain=$(probe rfb_cursor_probe.py --plain 127.0.0.1 5900 "$x" "$y" "/out/$label-plain")
+        drawn=$(cursor_check drawn "$info" "$WORK/$label.fb" "$plain" "$WORK/$label-plain.rgba" \
+            "$x" "$y")
+        [[ "$drawn" == drawn-ok* ]] || ok=0
+    fi
+    if ((ok)); then
+        printf 'ok    %-22s server-side move to (%d,%d): screen %s %s\n' \
+            "$label" "$x" "$y" "$marker" "$drawn"
+    else
+        printf 'FAIL  %-22s server-side move to (%d,%d): screen %s %s; %s\n' \
+            "$label" "$x" "$y" "$marker" "$drawn" "$summary"
+        failures=$((failures + 1))
+    fi
+}
+
+# Opens the Library window (Ctrl+Shift+O) in the windowed Firefox WINDOW, which
+# Openbox decorates, and sets LIBRARY to its X window id and lib_x, lib_y,
+# lib_w and lib_h to its client area's position and size (Openbox's frame
+# surrounds it). Measured on v26.09.1 (Library client area at 1,20): the title
+# bar covers 2-15 px above the client area, the top resize edge is the frame's
+# top row, and the bottom resize edge covers 0-2 px below the client area.
+open_library() {
     in_x xdotool windowactivate --sync "$WINDOW" key ctrl+shift+o
     LIBRARY=""
     for _ in $(seq 1 20); do
@@ -720,19 +882,32 @@ scenario_4() {
         end_run library-window "the Library window did not open (Ctrl+Shift+O)"
     fi
     sleep 2
-    # Client area position and size; Openbox's frame surrounds it.
     read -r lib_x lib_y lib_w lib_h < <(in_x xdotool getwindowgeometry "$LIBRARY" |
         sed -n -e 's/.*Position: \([0-9]*\),\([0-9]*\).*/\1 \2/p' \
             -e 's/.*Geometry: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | paste -sd ' ' -)
+}
+
+# Openbox decorates secondary windows such as the Library, and asks the image's
+# cursor theme for its title bar's, edges' and corners' cursors, and for a
+# title-bar drag's, by the names X programs use (left_ptr, top_side,
+# right_side, bottom_left_corner, fleur, ...), which the theme names as CSS
+# keywords. A client that does not ask for names gets the same pictures without
+# the name row. Continues in the scenario 3 container.
+scenario_4() {
+    echo "== scenario 4: Openbox's own cursors on a decorated window show native cursors"
+    open_library
     center_x=$((lib_x + lib_w / 2))
-    # Measured on v26.09.1 (Library client area at 1,20): the title bar covers
-    # 2-15 px above the client area, the top resize edge is the frame's top row,
-    # and the bottom resize edge covers 0-2 px below the client area.
-    check_point library-title-bar "$center_x" $((lib_y - 10)) glyph:default
-    check_point library-top-edge "$center_x" $((lib_y - 18)) glyph:ns-resize
-    check_point library-bottom-edge "$center_x" $((lib_y + lib_h + 1)) glyph:ns-resize
+    check_both library-title-bar "$center_x" $((lib_y - 10)) default
+    check_both library-top-edge "$center_x" $((lib_y - 18)) ns-resize
+    check_both library-bottom-edge "$center_x" $((lib_y + lib_h + 1)) ns-resize
+    # The right border is 1 px wide, just past the client area.
+    check_both library-right-edge $((lib_x + lib_w)) $((lib_y + lib_h / 2)) ew-resize --nudge-y
+    check_both library-bottom-left $((lib_x + 4)) $((lib_y + lib_h + 1)) nesw-resize
+    check_both library-bottom-right $((lib_x + lib_w - 6)) $((lib_y + lib_h + 1)) nwse-resize
+    # The frame's top-left corner, at the screen's (the Library opens at 0,0).
+    check_both library-top-left 0 0 nwse-resize
     check_drag library-title-drag none 1 "$center_x" $((lib_y - 10)) \
-        $((center_x + 100)) $((lib_y + 90)) glyph:move
+        $((center_x + 100)) $((lib_y + 90)) move
 }
 
 # Prints the title of the page window WIN (default WINDOW) shows: its window
@@ -2149,11 +2324,15 @@ scenario_8() {
 
 # With WEB_AUDIO=1 the image runs PulseAudio (a null sink, socket
 # /tmp/pulseaudio.sock) for Firefox, records the sink's monitor (audiorecorder,
-# socket /tmp/vnc-audio.sock: s16le, 2 channels, 44.1 kHz), and nginx relays
-# that on /websockify-audio, port 5800, to the web UI's PCMPlayer. Each check
-# below covers one hop, so a failure says where the sound stops. The probes run
-# in the container's network namespace; the sockets are files in its /tmp, so
-# the checks of those use docker exec.
+# socket /tmp/vnc-audio.sock: a "PCM1" header, then records of s16le, 2
+# channel, 48 kHz PCM, or of a count of silent frames, a gap, which it sends
+# instead once the sound has stayed near zero for 100 ms), and nginx relays
+# that on /websockify-audio, port 5800, to the web UI's PCMPlayer (see
+# ws_audio_probe.py). Silence, below, is what a listener hears: the PCM and the
+# gaps together, as the player plays them, are silent. Each check below covers
+# one hop, so a failure says where the sound stops. The probes run in the
+# container's network namespace; the sockets are files in its /tmp, so the
+# checks of those use docker exec.
 TONE=tone:1000,1500 # audio-page.html's left and right frequencies
 
 # check_audio LABEL COMMAND...: ok if COMMAND succeeds; prints its output.
@@ -2176,9 +2355,12 @@ ws_audio() {
 }
 
 # The audio services run and have their sockets, and nginx relays the stream.
+# By process name (pidof): the image's pulseaudio service starts it from a
+# script, as /opt/base/bin/pulseaudio, and the image's pgrep (busybox) matches
+# -x against that whole first argument.
 audio_services() {
     docker exec "$CONTAINER" sh -c '
-        pulseaudio=$(pgrep -x pulseaudio) && recorder=$(pgrep -x audiorecorder) &&
+        pulseaudio=$(pidof pulseaudio) && recorder=$(pidof audiorecorder) &&
             echo "pulseaudio $pulseaudio, audiorecorder $recorder"'
 }
 audio_sockets() {
@@ -2297,7 +2479,11 @@ scenario_9() {
     check_firefox_pulse firefox-pulse-before 0 0
     in_x xdotool windowactivate --sync "$WINDOW" \
         mousemove "$((DISPLAY_W / 2))" "$((DISPLAY_H / 2))" click 1
-    check_title audio-page-playing audio-playing "audio-playing state=running rate=44100"
+    # The page plays at the stream's rate (48 kHz, its header's, which the probe
+    # checks): PulseAudio's sink runs at 44.1 kHz until the recorder, which
+    # records at 48 kHz, starts on audio-silence-before's connection; the idle
+    # sink then switches to its alternate rate, 48 kHz, and Firefox follows it.
+    check_title audio-page-playing audio-playing "audio-playing state=running rate=48000"
     check_firefox_pulse firefox-pulse-playing 1 99
     # The hop before nginx: the recorder's socket. nc reads it until timeout stops
     # nc (so its status is timeout's); the analysis uses the capture's last second.
@@ -2670,6 +2856,48 @@ print(next(v["source"] for v in volumes if v.get("target") == "/etc/firefox/poli
             "${archived[0]} ping(s) archived with the policies, ${archived[1]} without them (expected 0, and some)"
         failures=$((failures + 1))
     fi
+}
+
+# cell_center INDEX: the page's cell INDEX's center, as "X Y".
+cell_center() {
+    local column=$(($1 % COLUMNS)) row=$(($1 / COLUMNS))
+    echo "$((column * CELL_W + CELL_W / 2)) $((row * CELL_H + CELL_H / 2))"
+}
+# A sample of shapes from cursor-page.html: default, pointer, text, e-resize and
+# help (cells 0, 3, 8, 21 and 2).
+PLAIN_CELLS="0 3 8 21 2"
+
+scenario_13a() {
+    echo "== scenario 13a: clients that do not ask for cursor names (cells $PLAIN_CELLS)"
+    start_firefox
+    local i x y
+    for i in $PLAIN_CELLS; do
+        read -r x y <<<"$(cell_center "$i")"
+        check_both "plain-cell$i" "$x" "$y" "${EXPECTED[$i]}"
+        fb_check "plain-cell$i" "$x" "$y"
+    done
+}
+
+scenario_13b() {
+    echo "== scenario 13b: server-side pointer moves over the page (cells 0, 3, 8, 21)"
+    start_firefox
+    local i x y from_x from_y
+    read -r from_x from_y <<<"$(cell_center 1)"
+    for i in 0 3 8 21; do
+        read -r x y <<<"$(cell_center "$i")"
+        still_check "still-cell$i" "$from_x" "$from_y" "$x" "$y" white
+    done
+}
+
+scenario_13c() {
+    echo "== scenario 13c: server-side pointer moves over Openbox's frame"
+    start_firefox_windowed
+    open_library
+    local center_x=$((lib_x + lib_w / 2))
+    still_check still-right-edge 400 300 $((lib_x + lib_w)) $((lib_y + lib_h / 2))
+    still_check still-bottom-edge 400 300 "$center_x" $((lib_y + lib_h + 1))
+    still_check still-title-bar 400 300 "$center_x" $((lib_y - 10))
+    still_check still-client 200 200 "$center_x" $((lib_y + lib_h / 2))
 }
 
 # Prints how long the absence waits were at the end, if this run measured any

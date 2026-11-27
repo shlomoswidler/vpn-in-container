@@ -24,11 +24,17 @@ window.addEventListener('error', e => reportError(e.message || (e.target && e.ta
 window.addEventListener('unhandledrejection', e => reportError(e.reason));
 </script>
 <script type="module">
-// Runs noVNC's real Cursor class (with the repo's patch) against cases.js.
-// All imports are static, so the checks finish before the load event and a
-// headless --screenshot or --dump-dom sees the final state.
-import Cursor from './core/util/cursor.js';
+// Runs the image's own noVNC Cursor class (and the name-row decoder it imports,
+// cursor-keyword.js) against cases.js. All imports are static, so the checks finish
+// before the load event and a headless --screenshot or --dump-dom sees the final state.
+import Cursor, { useFallback } from './core/util/cursor.js';
 import cases from './cases.js';
+
+// In its fallback (touch devices, or a browser without url() cursors) noVNC draws every
+// cursor as a picture and never sets a name: a run there would not test names at all.
+if (useFallback) {
+    throw new Error('noVNC is in its cursor fallback mode in this browser');
+}
 
 const target = document.getElementById('target');
 const cursor = new Cursor();

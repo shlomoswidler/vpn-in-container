@@ -1,23 +1,9 @@
 --- a/app/ui.js
 +++ b/app/ui.js
-@@ -1244,6 +1244,11 @@
-                     UI.updateAudioVolume();
-                 }, { once: true });
-             });
-+        } else if (UI.audioContext) {
-+            // Reconnected after the first user interaction: disconnecting
-+            // turned audio off, so restore it as the volume slider left it
-+            // (still muted if the user muted it).
-+            UI.updateAudioVolume();
-         }
- 
-         // Start desktop notification.
-@@ -1936,6 +1941,37 @@
-         WebUtil.writeSetting('audio_enabled', UI.audioContext.audioEnabled ? '1' : '0');
- 
+@@ -1971,6 +1971,37 @@
          UI.updateAudio();
-+    },
-+
+     },
+ 
 +    // Firefox sometimes never starts the AudioContext, even after a click
 +    // that allows it (only a reload of the page brings sound back): if sound
 +    // is on and the AudioContext is still not running AUDIO_START_TIMEOUT ms
@@ -47,10 +33,12 @@
 +            };
 +            ctx.addEventListener('statechange', onStateChange);
 +        }, UI.AUDIO_START_TIMEOUT);
-     },
- 
++    },
++
      updateAudio() {
-@@ -2013,6 +2049,9 @@
+         if (!UI.audioContext) return;
+ 
+@@ -2047,6 +2078,9 @@
              // Make sure the PCM player is started.
              UI.audioContext.player.start();
  
@@ -60,7 +48,7 @@
              // Set the volume value.
              UI.audioContext.player.volume(volume / 100);
  
-@@ -2031,6 +2070,9 @@
+@@ -2065,6 +2099,9 @@
              // Cancel any pending reconnect so a late timer cannot reopen the socket.
              clearAudioReconnectTimer();
  

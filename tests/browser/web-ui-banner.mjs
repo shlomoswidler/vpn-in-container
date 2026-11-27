@@ -3,13 +3,18 @@
 // a reload brings sound back, so when sound has been turned on and the AudioContext is still
 // not running AUDIO_START_MS later, the web UI says so in its status banner.
 //
-// The stall is made deterministic: a test-only preload replaces AudioContext.prototype.resume
-// with one that never settles. For the late start (session A), at a page time the test sets
-// (LATE_RESUME_MS after the speaker icon's click), the preload makes the AudioContext report
-// the state "running" and fires its "statechange" event, which is what ui.js watches; the real
-// context does not have to start, so the check does not depend on Firefox starting one (which
-// is what sometimes fails). Two sessions run at the same time, each with its own browser and
-// profile, against the same container's web UI:
+// The stall is made deterministic: a test-only preload makes every AudioContext report the
+// state "suspended" when the browser has in fact started it, and replaces
+// AudioContext.prototype.resume with one that never settles, which is what the page sees when
+// Firefox never starts the context. (Stubbing resume() alone is not enough: the web UI's player
+// builds its AudioContext in the click that turns sound on, and a context built in a user
+// gesture starts by itself.) The web UI's player, which plays only into a running context,
+// then plays nothing. For the late start (session A), at a page time the test sets
+// (LATE_RESUME_MS after the speaker icon's click), the preload lets the AudioContext report its
+// real state ("running") and fires its "statechange" event, which is what ui.js watches; the
+// check does not depend on Firefox starting a context late (which is what sometimes fails).
+// Two sessions run at the same time, each with its own browser and profile, against the same
+// container's web UI:
 //   A: a click with sound off shows no warning; then the speaker icon turns sound on, sound
 //      does not start, and the warning shows within the wait; then sound "starts" late and the
 //      warning goes away by itself.
@@ -35,19 +40,22 @@ const MESSAGE = 'Sound did not start. Reload the page, then click in it.';
 const MARGIN_MS = 1000;
 const LATE_RESUME_MS = AUDIO_START_MS + 1500;
 
-// Runs in every document before the web UI's scripts: resume() never settles; with RELEASE
-// true, once the page time in window.__releaseResumeAt (set by the test) has come, every
-// AudioContext reports the state "running" and fires "statechange". (RELEASE and WARNING are
-// defined around it by preloadSource.)
+// Runs in every document before the web UI's scripts: resume() never settles, and a running
+// AudioContext reports "suspended"; with RELEASE true, once the page time in
+// window.__releaseResumeAt (set by the test) has come, every AudioContext reports its real
+// state and fires "statechange". (RELEASE and WARNING are defined around it by preloadSource.)
 function stubAndRecord() {
     AudioContext.prototype.resume = () => new Promise(() => {});
+    const nativeState = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state').get;
+    let released = false;
+    Object.defineProperty(BaseAudioContext.prototype, 'state', {
+        configurable: true,
+        get() {
+            const state = nativeState.call(this);
+            return state === 'running' && !released ? 'suspended' : state;
+        },
+    });
     if (RELEASE) {
-        const nativeState = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state').get;
-        let released = false;
-        Object.defineProperty(BaseAudioContext.prototype, 'state', {
-            configurable: true,
-            get() { return released ? 'running' : nativeState.call(this); },
-        });
         const timer = setInterval(() => {
             if (window.__releaseResumeAt !== undefined && performance.now() >= window.__releaseResumeAt) {
                 clearInterval(timer);

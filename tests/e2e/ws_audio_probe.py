@@ -1,23 +1,37 @@
 #!/usr/bin/env python3
-"""Check the audio stream the web UI plays: its rate, its framing and what it carries.
+"""Check the audio stream the web UI plays: its format, its rate and what it carries.
 
-With WEB_AUDIO=1 the image's recorder writes what Firefox plays as raw PCM (signed 16-bit
-little-endian samples, two interleaved channels, left first, 44,100 frames a second) to
-/tmp/vnc-audio.sock, and nginx relays it as WebSocket messages on /websockify-audio, which
-the web UI's PCMPlayer (/opt/noVNC/app/pcm-player.min.js) decodes. PCMPlayer treats the
-messages as one stream of samples, but drops a message whose length is not a whole number of
-samples (2 bytes): every later sample would then be read a byte off, as noise.
+With WEB_AUDIO=1 the image's recorder (/opt/base/bin/audiorecorder, built from
+jlesage/docker-baseimage-gui's src/audiorecorder/audiorecorder-pulse.cpp) writes what Firefox
+plays to /tmp/vnc-audio.sock as a framed stream, and nginx relays its bytes as WebSocket messages
+on /websockify-audio, which the web UI's PCMPlayer (/opt/noVNC/app/pcm-player.min.js) decodes:
+  - a 12-byte stream header: "PCM1", the sample rate (u32 LE, 48000), the channels (u8, 2), the
+    sample format (u8, 1 = s16le) and 2 reserved bytes;
+  - then records: a type (u8), a payload length (u32 LE) and the payload. Type 0 is PCM: signed
+    16-bit little-endian samples, the channels interleaved, left first (the player drops a
+    record that is not whole frames). Type 1 is a gap: a u32 LE count of frames of silence that
+    were not sent (the player advances its clock by that much, so the listener hears silence).
+    The recorder sends a gap instead of PCM once every sample has stayed within +-64 of zero for
+    100 ms, and for a hole in what PulseAudio hands it.
+Message boundaries are arbitrary: a record can span messages, and the player joins them.
+
+What the listener hears is the stream's timeline: its PCM frames, with each gap's frames as
+silence. The checks run on that timeline, so a dropout sent as a gap counts as silence.
 
 `ws` mode connects as the web UI does (subprotocol "binary"), reads for SECONDS and checks:
-  - the data rate, 176,400 B/s to within 15 %, measured from the first message to the last
-  - that no message has an odd length
-  - the content, per EXPECT, in the stream PCMPlayer would decode (every message joined):
-    "silence": both channels' RMS below 1e-4 (full scale is 1)
-    "tone:LEFT_HZ,RIGHT_HZ": on each channel, over its last second, the spectrum's peak within
-      10 Hz of that channel's frequency, at least half the signal's energy at that frequency,
-      and an RMS within a factor of 2 of a 0.25 amplitude sine's (tests/e2e/audio-page.html)
-`raw` mode checks the content of FILE, a capture of the recorder's socket (the step before
-nginx), the same way; its rate is not checked, since the capture's length is not known exactly.
+  - the format: the header, as above, then only whole records of a known type, PCM records of
+    whole frames, gap records of 4 bytes (a capture may end inside a record)
+  - the rate: the timeline's frames per second, 48,000 to within 15 %, measured from the first
+    message that completes a record to the last (stream_summary)
+  - the content, per EXPECT:
+    "silence": both channels' RMS over the timeline below 1e-4 (full scale is 1)
+    "tone:LEFT_HZ,RIGHT_HZ": over the timeline's last second, no gap, and on each channel the
+      spectrum's peak within 10 Hz of that channel's frequency, at least half the signal's
+      energy at that frequency, and an RMS within a factor of 2 of a 0.25 amplitude sine's
+      (tests/e2e/audio-page.html)
+`raw` mode checks FILE, a capture of the recorder's socket (the step before nginx; a fresh
+connection starts with the header), the same way; its rate is not checked, since the capture's
+length is not known exactly.
 
 Prints a JSON summary; "problems" lists every check that failed. Exit status 0 when there is
 none, 1 when there is, 2 for a usage error.
@@ -50,11 +64,24 @@ OPCODE_PONG = 0xA
 DATA_OPCODES = (OPCODE_CONTINUATION, OPCODE_TEXT, OPCODE_BINARY)
 CONTROL_OPCODES = (OPCODE_CLOSE, OPCODE_PING, OPCODE_PONG)
 
-RATE = 44100
+# The stream's format (the recorder's make_header, fill_pcm_record and fill_gap_record; the
+# player's parseRx).
+MAGIC = b"PCM1"
+STREAM_HEADER = struct.Struct("<4sIBBH")  # magic, rate, channels, format, reserved
+RECORD_HEADER = struct.Struct("<BI")  # type, payload length
+FORMAT_S16LE = 1
+RECORD_PCM = 0
+RECORD_GAP = 1
+GAP_PAYLOAD = struct.Struct("<I")  # frames of silence
+# The player stops at a longer record (MAX_RECORD_BYTES in pcm-player.js).
+MAX_RECORD_BYTES = 1024 * 1024
+RATE = 48000
 CHANNELS = 2
 SAMPLE_BYTES = 2
 FRAME_BYTES = CHANNELS * SAMPLE_BYTES
-BYTE_RATE = RATE * FRAME_BYTES
+# The probe reads a few seconds: a stream that stands for more than this (in its gaps) is
+# refused, which also keeps the timeline small.
+MAX_TIMELINE_FRAMES = 60 * RATE
 RATE_TOLERANCE = 0.15
 SILENCE_RMS = 1e-4
 TONE_AMPLITUDE = 0.25
@@ -62,13 +89,17 @@ TONE_RMS = TONE_AMPLITUDE / math.sqrt(2)
 RMS_FACTOR = 2.0
 PEAK_TOLERANCE_HZ = 10.0
 MIN_TONE_FRACTION = 0.5
-# The peak search: a Hann-windowed FFT of the last FFT_SIZE frames (5.4 Hz bins at 44.1 kHz).
+# The peak search: a Hann-windowed FFT of the last FFT_SIZE frames (5.9 Hz bins at 48 kHz).
 FFT_SIZE = 8192
 CONNECT_TIMEOUT_S = 10
 
 
 class ProtocolError(Exception):
     """The server broke the WebSocket protocol (RFC 6455)."""
+
+
+class StreamError(Exception):
+    """The audio stream is not in the recorder's framed format (the module docstring)."""
 
 
 def accept_key(key: str) -> str:
@@ -227,6 +258,80 @@ def capture(host: str, port: int, seconds: float) -> list[tuple[float, bytes]]:
     return messages
 
 
+def parse_stream(data: bytes) -> tuple[dict, list[tuple[int, bytes | int]], int]:
+    """DATA's stream header, its whole records, and how many bytes trail the last of them.
+
+    Each record is (RECORD_PCM, its samples) or (RECORD_GAP, its frames); the trailing bytes are
+    a record the capture cut off. Raises StreamError for what the recorder does not send: no
+    header or a header other than 48 kHz s16le stereo, an unknown record type, PCM that is not
+    whole frames, a gap whose payload is not 4 bytes, or a record over MAX_RECORD_BYTES.
+    """
+    if len(data) < STREAM_HEADER.size:
+        raise StreamError(f"{len(data)} byte(s), less than the {STREAM_HEADER.size}-byte header")
+    magic, rate, channels, sample_format, _reserved = STREAM_HEADER.unpack_from(data)
+    if magic != MAGIC:
+        raise StreamError(f"no {MAGIC.decode()} header: starts {data[: STREAM_HEADER.size].hex()}")
+    header = {"rate": rate, "channels": channels, "format": sample_format}
+    wrong = [
+        f"{name} {header[name]}, not {expected}"
+        for name, expected in (("rate", RATE), ("channels", CHANNELS), ("format", FORMAT_S16LE))
+        if header[name] != expected
+    ]
+    if wrong:
+        raise StreamError("header: " + ", ".join(wrong))
+    records: list[tuple[int, bytes | int]] = []
+    offset = STREAM_HEADER.size
+    while len(data) - offset >= RECORD_HEADER.size:
+        kind, length = RECORD_HEADER.unpack_from(data, offset)
+        where = f"record {len(records)} (byte {offset})"
+        if kind not in (RECORD_PCM, RECORD_GAP):
+            raise StreamError(f"{where}: unknown type {kind}")
+        if length > MAX_RECORD_BYTES:
+            raise StreamError(f"{where}: {length} bytes, over {MAX_RECORD_BYTES}")
+        if kind == RECORD_PCM and length % FRAME_BYTES:
+            raise StreamError(
+                f"{where}: {length} bytes of PCM, not whole {FRAME_BYTES}-byte frames"
+            )
+        if kind == RECORD_GAP and length != GAP_PAYLOAD.size:
+            raise StreamError(f"{where}: a gap of {length} bytes, not {GAP_PAYLOAD.size}")
+        end = offset + RECORD_HEADER.size + length
+        if end > len(data):
+            break
+        payload = data[offset + RECORD_HEADER.size : end]
+        records.append((kind, GAP_PAYLOAD.unpack(payload)[0] if kind == RECORD_GAP else payload))
+        offset = end
+    return header, records, len(data) - offset
+
+
+def timeline(records: list[tuple[int, bytes | int]]) -> tuple[bytes, list[tuple[int, int]]]:
+    """What the listener hears from RECORDS, as PCM: each PCM record's samples, and each gap's
+    frames as zeros (the player advances its clock over a gap); and each gap as (its first
+    frame in that PCM, its frames). Raises StreamError past MAX_TIMELINE_FRAMES."""
+    parts, gaps, frames = [], [], 0
+    for kind, payload in records:
+        count = payload if kind == RECORD_GAP else len(payload) // FRAME_BYTES
+        if frames + count > MAX_TIMELINE_FRAMES:
+            raise StreamError(f"over {MAX_TIMELINE_FRAMES} frames of sound in a short capture")
+        if kind == RECORD_GAP:
+            gaps.append((frames, count))
+            parts.append(bytes(count * FRAME_BYTES))
+        else:
+            parts.append(payload)
+        frames += count
+    return b"".join(parts), gaps
+
+
+def record_ends(records: list[tuple[int, bytes | int]]) -> list[tuple[int, int]]:
+    """For each of RECORDS (parsed from the start of a stream), the stream offset at which it
+    ends and the timeline frames up to its end."""
+    ends, offset, frames = [], STREAM_HEADER.size, 0
+    for kind, payload in records:
+        offset += RECORD_HEADER.size + (GAP_PAYLOAD.size if kind == RECORD_GAP else len(payload))
+        frames += payload if kind == RECORD_GAP else len(payload) // FRAME_BYTES
+        ends.append((offset, frames))
+    return ends
+
+
 def decode(pcm: bytes) -> tuple[list[float], list[float]]:
     """The left and right channels of PCM (whole frames only), scaled to [-1, 1)."""
     frames = len(pcm) // FRAME_BYTES
@@ -306,12 +411,35 @@ def parse_expect(expect: str) -> tuple[float, float] | None:
     return float(left), float(right)
 
 
-def content_summary(pcm: bytes, expect: str) -> dict:
-    """What PCM carries, and the problems with it for EXPECT (see the module docstring)."""
+def content_summary(data: bytes, expect: str) -> dict:
+    """What the stream DATA carries, and the problems with it for EXPECT (the module docstring)."""
     tones = parse_expect(expect)
-    left, right = decode(pcm)
-    summary = {"expect": expect, "frames": len(left), "problems": []}
+    summary = {"expect": expect, "problems": []}
     problems = summary["problems"]
+    try:
+        header, records, trailing = parse_stream(data)
+        pcm, gaps = timeline(records)
+    except StreamError as err:
+        problems.append(f"stream: {err}")
+        return summary
+    left, right = decode(pcm)
+    summary.update(
+        stream_rate=header["rate"],
+        records=len(records),
+        gap_records=len(gaps),
+        frames=len(left),
+        gap_frames=sum(frames for _, frames in gaps),
+        trailing_bytes=trailing,
+    )
+    if tones is not None:
+        # The last second: a gap there is a dropout the listener hears as silence.
+        start = len(left) - RATE
+        gap_frames = sum(
+            max(0, min(at + frames, len(left)) - max(at, start)) for at, frames in gaps
+        )
+        summary["last_second_gap_frames"] = gap_frames
+        if gap_frames:
+            problems.append(f"{gap_frames} frame(s) of the last second sent as a gap (silence)")
     for name, samples, hz in (
         ("left", left, tones and tones[0]),
         ("right", right, tones and tones[1]),
@@ -344,31 +472,46 @@ def content_summary(pcm: bytes, expect: str) -> dict:
 
 
 def stream_summary(messages: list[tuple[float, bytes]], expect: str) -> dict:
-    """content_summary of MESSAGES joined, with the checks of their rate and lengths."""
+    """content_summary of MESSAGES joined (one stream), with the check of its rate.
+
+    The rate is timed from the first message that completes a record, not from the first
+    message: the recorder sends its header as soon as a client connects, but its first record
+    only once PulseAudio hands it sound (2 s later when the client is its first, measured on
+    v26.11.3). It is the timeline frames of the records completed after that message, over the
+    time from it to the last message. first_record_s is that wait.
+    """
     sizes = [len(payload) for _, payload in messages]
-    pcm = b"".join(payload for _, payload in messages)
-    summary = content_summary(pcm, expect)
+    data = b"".join(payload for _, payload in messages)
+    summary = content_summary(data, expect)
     problems = summary.pop("problems")
-    odd = sum(1 for size in sizes if size % SAMPLE_BYTES)
-    rate = None
-    if len(messages) >= 2 and messages[-1][0] > messages[0][0]:
-        rate = (len(pcm) - sizes[0]) / (messages[-1][0] - messages[0][0])
+    rate = first_record_s = None
+    if "frames" in summary:
+        ends = record_ends(parse_stream(data)[1])
+        received = 0
+        for at, payload in messages:
+            received += len(payload)
+            if ends and received >= ends[0][0]:
+                first_record_s = at - messages[0][0]
+                done = max(frames for end, frames in ends if end <= received)
+                if messages[-1][0] > at:
+                    rate = (summary["frames"] - done) / (messages[-1][0] - at)
+                break
     summary.update(
         messages=len(messages),
-        bytes=len(pcm),
+        bytes=len(data),
         rate=rate and round(rate),
+        first_record_s=first_record_s and round(first_record_s, 3),
         min_size=min(sizes, default=0),
         max_size=max(sizes, default=0),
-        odd_messages=odd,
-        unaligned_messages=sum(1 for size in sizes if size % FRAME_BYTES),
     )
     stream_problems = []
-    if rate is None:
+    # Without frames, content_summary has reported why the stream could not be read.
+    if "frames" in summary and rate is None:
         stream_problems.append(f"{len(messages)} message(s): no rate to measure")
-    elif abs(rate - BYTE_RATE) > BYTE_RATE * RATE_TOLERANCE:
-        stream_problems.append(f"rate {rate:.0f} B/s, not {BYTE_RATE} B/s +-{RATE_TOLERANCE:.0%}")
-    if odd:
-        stream_problems.append(f"{odd} message(s) of an odd length, which PCMPlayer drops")
+    elif rate is not None and abs(rate - RATE) > RATE * RATE_TOLERANCE:
+        stream_problems.append(
+            f"rate {rate:.0f} frames/s, not {RATE} frames/s +-{RATE_TOLERANCE:.0%}"
+        )
     summary["problems"] = stream_problems + problems
     return summary
 
@@ -390,9 +533,9 @@ def main(argv: list[str]) -> int:
             summary = stream_summary(capture(host, port, seconds), expect)
         else:
             with open(path, "rb") as capture_file:
-                pcm = capture_file.read()
-            summary = content_summary(pcm, expect)
-            summary["bytes"] = len(pcm)
+                data = capture_file.read()
+            summary = content_summary(data, expect)
+            summary["bytes"] = len(data)
             summary["problems"] = summary.pop("problems")
     except (ProtocolError, OSError) as err:
         summary = {"expect": expect, "problems": [f"{type(err).__name__}: {err}"]}

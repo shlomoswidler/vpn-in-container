@@ -22,7 +22,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 ENV_FILE = REPO_ROOT / ".env.example"
-GENERATOR = REPO_ROOT / "config" / "cursors" / "generate_native_theme.py"
 IMAGE_OVERLAYS = REPO_ROOT / "tests" / "image_overlays.py"
 SERVICE_ARGS = REPO_ROOT / "tests" / "e2e" / "service_args.py"
 PROXY_TEMPLATE = REPO_ROOT / "config" / "autoheal-proxy" / "haproxy.cfg"
@@ -210,13 +209,6 @@ def proxy_server_timeout_seconds() -> int:
         raise AssertionError(f"want one `timeout server` line in {PROXY_TEMPLATE}: {found}")
     value, unit = found[0]
     return int(int(value) * units[unit])
-
-
-def generator_nominal_size() -> int:
-    spec = importlib.util.spec_from_file_location("generate_native_theme", GENERATOR)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.NOMINAL_SIZE
 
 
 def load_image_overlays():
@@ -723,9 +715,10 @@ class ComposeTests(unittest.TestCase):
         self.assertLessEqual(FIREFOX_PREFS, prefs)
 
     def test_firefox_plays_web_audio_with_a_bigger_output_buffer(self):
-        # With Firefox's default it asks PulseAudio for 49.98 ms, and its stream underruns when the
-        # host's CPUs are busy, and each underrun drops 10 ms blocks from the web UI's sound.
-        # 4096 frames (185.76 ms) had none in 39 loaded runs of tests/e2e/run.sh scenario 9.
+        # With Firefox's default it asks PulseAudio for 50.00 ms (at 48 kHz), and its stream
+        # underruns when the host's CPUs are busy, leaving silence in the web UI's sound. 4096
+        # frames (170.67 ms) had 3 underruns in 12 loaded runs of tests/e2e/run.sh scenario 9,
+        # the default 38 in 12 (image v26.11.3; docker-compose.yml has the details).
         environment = self.services["firefox"].get("environment", {})
         self.assertEqual(
             environment.get("FF_PREF_AUDIO_OUTPUT_BUFFER"), "media.cubeb_latency_mtg_frames=4096"
@@ -736,6 +729,13 @@ class ComposeTests(unittest.TestCase):
         # and the web UI hides its audio controls, so pages play without sound.
         self.assertEqual(self.services["firefox"].get("environment", {}).get("WEB_AUDIO"), "1")
 
+    def test_firefox_keeps_the_web_ui_microphone_off(self):
+        # New in the image's base (baseimage-gui 4.15.0): with 1, the web UI can send the
+        # viewer's microphone to the container. Off, as the image's default is, but stated, so
+        # turning it on is a change of its own here.
+        environment = self.services["firefox"].get("environment", {})
+        self.assertEqual(environment.get("WEB_MICROPHONE"), "0")
+
     def test_firefox_is_restarted_in_place_when_it_exits(self):
         # The image's default is 0: Firefox exiting (quitting, closing its last window, a crash)
         # stops the container. 1 starts Firefox again in the running container.
@@ -744,24 +744,23 @@ class ComposeTests(unittest.TestCase):
 
     def test_firefox_mounts_each_patched_image_file_read_only(self):
         # Each file tests/image_overlays.py checks against the image's is mounted over that
-        # file, and no other file is mounted over the image's noVNC client or its services
-        # (/etc/services.d): an overlay without the check, or a check of a file nothing
-        # mounts, fails here.
+        # file, and no other file is mounted over the image's noVNC client, its services
+        # (/etc/services.d) or its cursor themes (the icon directories): an overlay without the
+        # check, or a check of a file nothing mounts, fails here. So does a mount of a cursor
+        # theme or of a noVNC file the image now ships itself (its viewer-cursor theme and
+        # its noVNC's cursor.js and cursor-keyword.js show the viewer's native cursors).
+        watched = ("/opt/noVNC/", "/etc/services.d/", "/opt/base/share/icons/", "/usr/share/icons/")
         mounted = {
             volume["target"]: volume
             for volume in self.services["firefox"].get("volumes", [])
-            if volume.get("target", "").startswith(("/opt/noVNC/", "/etc/services.d/"))
+            if volume.get("target", "").startswith(watched)
         }
         overlays = {overlay.target: overlay for overlay in image_overlays()}
         # Files of the repo's own, not overlays of the image's: no image file to check them
         # against. The image has no /etc/services.d/xrdb/sync; the file adds the sync flag to
         # its xrdb service (tests/image_overlays.py checks that the image still has that
         # service, and no sync file of its own).
-        own = {
-            "/opt/noVNC/core/util/cursor-keyword.js",
-            "/opt/noVNC/core/util/core-glyphs.js",
-            "/etc/services.d/xrdb/sync",
-        }
+        own = {"/etc/services.d/xrdb/sync"}
         self.assertEqual(set(mounted), set(overlays) | own)
         for target, overlay in overlays.items():
             with self.subTest(target=target):
@@ -806,9 +805,27 @@ class ComposeTests(unittest.TestCase):
         # The browser and e2e tests start Firefox with it too (tests/e2e/service_args.py).
         self.assertIn(f"{source}:/etc/services.d/xrdb/sync:ro", e2e_service_args(self.config))
 
-    def test_firefox_cursor_size_matches_the_theme(self):
-        size = self.services["firefox"].get("environment", {}).get("XCURSOR_SIZE")
-        self.assertEqual(size, str(generator_nominal_size()))
+    def test_firefox_leaves_the_cursor_theme_to_the_image(self):
+        # The image sets XCURSOR_THEME=viewer-cursor and XCURSOR_PATH in /etc/cont-env.d (its
+        # theme names each cursor for the web UI, which then shows the viewer's native cursor),
+        # and no XCURSOR_SIZE: its theme has one size. The service's own value of any of them
+        # would override the image's.
+        environment = self.services["firefox"].get("environment", {})
+        for name in ("XCURSOR_THEME", "XCURSOR_SIZE", "XCURSOR_PATH"):
+            with self.subTest(name=name):
+                self.assertNotIn(name, environment)
+
+    def test_firefox_mounts_no_openbox_init_script(self):
+        # The image's own Openbox configuration has no top border (keepBorder no) and no
+        # Alt+drag bindings, which init scripts 57 and 58 used to remove (tests/e2e/run.sh
+        # checks the running container's /var/run/openbox/rc.xml with tests/openbox_guard.py).
+        targets = [
+            volume.get("target", "") for volume in self.services["firefox"].get("volumes", [])
+        ]
+        self.assertEqual(
+            [target for target in targets if re.match(r"/etc/cont-init\.d/5[78]-openbox-", target)],
+            [],
+        )
 
 
 class BuildPinRuleTests(unittest.TestCase):

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Turn the firefox service from `docker compose config --format json` (stdin)
 into the image name (first line) and `docker run` arguments (one per line)
-that reproduce its browser setup: the XCURSOR_*, display, WEB_AUDIO and FF_PREF_*
-environment variables, and the read-only mounts under the cursor-related
-directories, the Firefox profile (userChrome.css, customKeys.json), the
-Firefox install directory (autoconfig) and the image's services (the shutdown
-script, /etc/services.d/app/kill, and xrdb's sync flag,
+that reproduce its browser setup: the display, WEB_AUDIO, WEB_MICROPHONE and
+FF_PREF_* environment variables, and the read-only mounts under the noVNC
+client, the init scripts, the Firefox profile (userChrome.css,
+customKeys.json), the Firefox install directory (autoconfig) and the image's
+services (the shutdown script, /etc/services.d/app/kill, and xrdb's sync flag,
 /etc/services.d/xrdb/sync). It also carries the service's security options,
 capabilities, read-only root and limits (tests/run_args.py), so the test runs
 Firefox as hardened as the service.
+
+The service sets no XCURSOR_* variable and mounts nothing under the cursor
+theme directories (the image's own viewer-cursor theme shows the viewer's
+native cursors), but both still pass through: tests/e2e/run.sh fails when the
+arguments hold either, so one added back to docker-compose.yml is caught.
 """
 
 import importlib.util
@@ -25,11 +30,13 @@ ENV_KEYS = (
     "DISPLAY_HEIGHT",
     "DARK_MODE",
     "WEB_AUDIO",
+    "WEB_MICROPHONE",
     "KEEP_APP_RUNNING",
 )
 FF_PREF_PREFIX = "FF_PREF_"
 MOUNT_PREFIXES = (
     "/usr/share/icons/",
+    "/opt/base/share/icons/",
     "/opt/noVNC/",
     "/etc/cont-init.d/",
     "/etc/services.d/",

@@ -33,22 +33,25 @@ window.addEventListener('unhandledrejection', e => {
 </script>
 <script type="module">
 // Runs the image's real PCMPlayer (app/pcm-player.min.js, the web UI's audio decoder) on
-// synthetic audio in the recorder's format: s16le, 2 interleaved channels (left first),
-// 44.1 kHz, fed in real time as the web UI feeds WebSocket messages. A splitter and two
-// analysers tap the player's gain node (its output, after the volume) instead of the
-// speakers, through a muted gain, so the run makes no sound.
+// synthetic audio in the image's recorder's framed format, fed in real time as the web UI
+// feeds WebSocket messages: a 12-byte header ("PCM1", rate u32 LE 48000, 2 channels, format 1
+// = s16le, 2 reserved bytes), then records of a type byte, a u32 LE length and the payload:
+// type 0 s16le PCM (2 interleaved channels, left first), type 1 a u32 LE count of frames of
+// silence that were not sent (a gap). A splitter and two analysers tap the player's gain node
+// (its output, after the volume) instead of the speakers, through a muted gain, so the run
+// makes no sound.
 //
-// Before any user gesture, the browser's autoplay policy must keep the player's
-// AudioContext suspended, and the player must play nothing. Then the page asks for a click
-// (title CLICK_TITLE), which the test driver makes as a real (trusted) click; the player's
-// own handler (app/unmute.min.js) resumes the context, and the rest of the cases run.
+// The player builds its AudioContext in start(), as ui.js calls it when audio is turned on;
+// here that is before any user gesture, so the browser's autoplay policy must keep the
+// context suspended, and the player must play nothing. Then the page asks for a click (title
+// CLICK_TITLE), which the test driver makes as a real (trusted) click; the player's own
+// handler (app/unmute.min.js) resumes the context, and the rest of the cases run.
 // The result, in #result: {"total", "failed", "failures", "cases"}.
 import { PCMPlayer } from './app/pcm-player.min.js';
 
 const CLICK_TITLE = 'audio harness: click to start';
-const RATE = 44100;
-const BYTE_RATE = RATE * 4;
-const MESSAGE_BYTES = 1764; // 10 ms: the recorder's fragment
+const RATE = 48000;
+const RECORD_FRAMES = 960; // 20 ms: the recorder's record of silence (--latency-msec 20)
 const LEFT_HZ = 1000;
 const RIGHT_HZ = 1500;
 const AMPLITUDE = 0.25;
@@ -68,30 +71,91 @@ function tone(seconds) {
     return new Uint8Array(view.buffer);
 }
 
-// BYTES cut into messages whose sizes cycle through SIZES, each with the stream offset it
-// starts at; every message is its own ArrayBuffer, as a WebSocket delivers it.
-function cut(bytes, sizes) {
+// The stream header, with MAGIC (4 ASCII characters) and RATE.
+function header(magic = 'PCM1', rate = RATE) {
+    const bytes = new Uint8Array(12);
+    for (let i = 0; i < 4; i++) bytes[i] = magic.charCodeAt(i);
+    new DataView(bytes.buffer).setUint32(4, rate, true);
+    bytes[8] = 2;
+    bytes[9] = 1;
+    return bytes;
+}
+
+// A record of TYPE with PAYLOAD.
+function record(type, payload) {
+    const bytes = new Uint8Array(5 + payload.length);
+    bytes[0] = type;
+    new DataView(bytes.buffer).setUint32(1, payload.length, true);
+    bytes.set(payload, 5);
+    return bytes;
+}
+
+// Parts of a stream, each {bytes, frames}: the frames of the timeline (what the listener
+// hears) it carries.
+function headerPart(magic, rate) {
+    return [{ bytes: header(magic, rate), frames: 0 }];
+}
+function pcmParts(pcm, frames = RECORD_FRAMES) {
+    const parts = [];
+    for (let offset = 0; offset < pcm.length; offset += frames * 4) {
+        const samples = pcm.subarray(offset, offset + frames * 4);
+        parts.push({ bytes: record(0, samples), frames: samples.length / 4 });
+    }
+    return parts;
+}
+function gapPart(frames) {
+    const payload = new Uint8Array(4);
+    new DataView(payload.buffer).setUint32(0, frames, true);
+    return [{ bytes: record(1, payload), frames }];
+}
+// PCM with no framing (the old stream), due as if it were played: 20 ms a part.
+function rawParts(pcm) {
+    const parts = [];
+    for (let offset = 0; offset < pcm.length; offset += RECORD_FRAMES * 4) {
+        const bytes = pcm.subarray(offset, offset + RECORD_FRAMES * 4);
+        parts.push({ bytes, frames: bytes.length / 4 });
+    }
+    return parts;
+}
+
+// The bytes of PARTS cut into messages whose sizes cycle through SIZES, each an ArrayBuffer of
+// its own, as a WebSocket delivers it, with the timeline frame at which the part its first
+// byte belongs to starts (when it is due).
+function cut(parts, sizes) {
+    const total = parts.reduce((n, part) => n + part.bytes.length, 0);
+    const bytes = new Uint8Array(total);
+    const starts = []; // [byte offset, frame] of each part
+    let offset = 0, frame = 0;
+    for (const part of parts) {
+        bytes.set(part.bytes, offset);
+        starts.push([offset, frame]);
+        offset += part.bytes.length;
+        frame += part.frames;
+    }
     const messages = [];
-    for (let offset = 0, i = 0; offset < bytes.length; i++) {
+    for (let at = 0, i = 0, part = 0; at < total; i++) {
+        while (part + 1 < starts.length && starts[part + 1][0] <= at) part++;
         const size = sizes[i % sizes.length];
-        messages.push({ offset, data: bytes.slice(offset, offset + size).buffer });
-        offset += size;
+        messages.push({ frame: starts[part][1], data: bytes.slice(at, at + size).buffer });
+        at += size;
     }
     return messages;
 }
 
-// Feeds MESSAGES to PLAYER in real time, each LEAD_S before its offset is due (as network
+// Feeds MESSAGES to PLAYER in real time, each LEAD_S before its frame is due (as network
 // buffering would; fed exactly on time, timer jitter makes the player miss its start times
-// and restart with a fade). Resolves once the last is fed: LEAD_S before it plays, so the
-// analysers' window (32768 samples, 0.68 s at 48 kHz) then holds only this stream.
+// and restart with a fade), after resetting its stream as ui.js does when its socket opens.
+// Resolves once the last is fed: LEAD_S before it plays, so the analysers' window (32768
+// samples, 0.68 s at 48 kHz) then holds only this stream.
 const LEAD_S = 0.1;
 function feed(player, messages) {
+    player.resetStream();
     return new Promise(resolve => {
         const start = performance.now();
         let next = 0;
         const timer = setInterval(() => {
-            const due = ((performance.now() - start) / 1000 + LEAD_S) * BYTE_RATE;
-            while (next < messages.length && messages[next].offset <= due) {
+            const due = ((performance.now() - start) / 1000 + LEAD_S) * RATE;
+            while (next < messages.length && messages[next].frame <= due) {
                 player.feed(messages[next++].data);
             }
             if (next === messages.length) {
@@ -119,7 +183,57 @@ function tap(player) {
     player.gainNode.disconnect();
     player.gainNode.connect(splitter);
     mute.connect(ctx.destination);
-    return analysers;
+    return { analysers, splitter, mute };
+}
+
+// Records what PLAYER's output carries from now on, block by block (an AudioWorklet node fed
+// from its gain node, which the browser pulls through the tap's muted gain). Resolves, once
+// the node has processed its first block (so nothing played after that is missed), to a
+// function that stops the recording and returns {left, right}: Float32Arrays of every frame
+// from that block on, a block with no input (no sound playing: Chrome then gives the node no
+// channels) as 0.
+const RECORDER_SOURCE = `registerProcessor('output-recorder', class extends AudioWorkletProcessor {
+    process(inputs) {
+        const channels = inputs[0];
+        this.port.postMessage(channels.length === 2 ?
+            { frame: currentFrame, left: channels[0].slice(), right: channels[1].slice() } :
+            { frame: currentFrame });
+        return true;
+    }
+});`;
+async function startRecording(player, taps) {
+    const ctx = player.audioCtx;
+    const url = URL.createObjectURL(new Blob([RECORDER_SOURCE], { type: 'text/javascript' }));
+    await ctx.audioWorklet.addModule(url);
+    const node = new AudioWorkletNode(ctx, 'output-recorder', {
+        numberOfInputs: 1, numberOfOutputs: 1, channelCount: 2, channelCountMode: 'explicit',
+        outputChannelCount: [2],
+    });
+    const blocks = [];
+    const running = new Promise(resolve => {
+        node.port.onmessage = event => {
+            blocks.push(event.data);
+            resolve();
+        };
+    });
+    player.gainNode.connect(node);
+    node.connect(taps.mute);
+    await running;
+    return () => {
+        player.gainNode.disconnect(node);
+        node.disconnect();
+        node.port.onmessage = null;
+        const first = blocks[0].frame;
+        const recorded = blocks.filter(block => block.left);
+        const length = Math.max(0, ...recorded.map(block => block.frame + block.left.length - first));
+        const left = new Float32Array(length);
+        const right = new Float32Array(length);
+        for (const block of recorded) {
+            left.set(block.left, block.frame - first);
+            right.set(block.right, block.frame - first);
+        }
+        return { left, right };
+    };
 }
 
 function rms(samples) {
@@ -161,7 +275,7 @@ function measure(analyser, hz, rate) {
 }
 
 const cases = [];
-function record(name, ok, details) {
+function recordCase(name, ok, details) {
     cases.push({ name, ok: Boolean(ok), details });
 }
 
@@ -188,23 +302,27 @@ function details(left, right) {
     }]));
 }
 
-// The web UI builds its player this way (ui.js), then starts it and sets the volume once
+// The web UI builds its player this way (ui.js), then starts it (which builds its
+// AudioContext, at the rate it defaults to: the stream's, 48 kHz) and sets the volume once
 // audio is turned on (updateAudio).
-const player = new PCMPlayer({ encoding: '16bitIntLE', channels: 2, sampleRate: 44100 });
-const ctx = player.audioCtx;
-const [leftTap, rightTap] = tap(player);
+const player = new PCMPlayer({ encoding: '16bitIntLE', channels: 2 });
 player.start();
 player.volume(VOLUME);
+const ctx = player.audioCtx;
+const taps = tap(player);
+const [leftTap, rightTap] = taps.analysers;
 const rate = ctx.sampleRate;
 const pcm = tone(SECONDS);
+const toneStream = [...headerPart(), ...pcmParts(pcm)];
+const RECORD_BYTES = 5 + RECORD_FRAMES * 4;
 
 // 1. Before a gesture the context stays suspended and the player drops what it is fed.
 const stateBefore = ctx.state;
-await feed(player, cut(pcm.slice(0, BYTE_RATE / 2), [MESSAGE_BYTES]));
+await feed(player, cut([...headerPart(), ...pcmParts(pcm.slice(0, RATE * 2))], [RECORD_BYTES]));
 const silentBefore = [leftTap, rightTap].map(a => measure(a, LEFT_HZ, rate).rms);
-record('suspended before a gesture', stateBefore === 'suspended' && ctx.state === 'suspended' &&
+recordCase('suspended before a gesture', stateBefore === 'suspended' && ctx.state === 'suspended' &&
     silentBefore.every(level => level === 0), {
-    stateBefore, stateAfterFeeding: ctx.state, rms: silentBefore,
+    stateBefore, stateAfterFeeding: ctx.state, rms: silentBefore, sampleRate: rate,
 });
 
 // 2. A click resumes it (through the player's own unmute handler).
@@ -215,41 +333,119 @@ document.title = 'audio harness: running';
 for (let waited = 0; ctx.state !== 'running' && waited < 5000; waited += 50) {
     await new Promise(resolve => setTimeout(resolve, 50));
 }
-record('running after a click', ctx.state === 'running', { state: ctx.state, sampleRate: rate });
+recordCase('running after a click', ctx.state === 'running', { state: ctx.state, sampleRate: rate });
 
-// 3. The tone, in the recorder's 10 ms messages, comes out on the right channels at the
-// right frequencies and volume.
-await feed(player, cut(pcm, [MESSAGE_BYTES]));
+// 3. The tone, in the recorder's 20 ms records, one message each (the header with the first),
+// comes out on the right channels at the right frequencies and volume.
+await feed(player, cut(toneStream, [12 + RECORD_BYTES, RECORD_BYTES]));
 let left = measure(leftTap, LEFT_HZ, rate);
 let right = measure(rightTap, RIGHT_HZ, rate);
 let problems = toneProblems(left, right);
-record('tone decoded in 1764-byte messages', problems.length === 0, { problems, ...details(left, right) });
+recordCase('tone decoded in one message a record', problems.length === 0,
+    { problems, ...details(left, right) });
 
-// 4. Messages of whole samples but not whole frames decode the same: the player keeps one
-// stream of samples across messages.
-await feed(player, cut(pcm, [1766, 1762]));
+// 4. Messages cut anywhere (inside the header, a record's header, a sample) decode the same:
+// the player joins them into one stream of records.
+await feed(player, cut(toneStream, [7, 1765, 3, 1763, 2]));
 left = measure(leftTap, LEFT_HZ, rate);
 right = measure(rightTap, RIGHT_HZ, rate);
 problems = toneProblems(left, right);
-record('tone decoded in 1766/1762-byte messages', problems.length === 0, { problems, ...details(left, right) });
+recordCase('tone decoded in messages cut anywhere', problems.length === 0,
+    { problems, ...details(left, right) });
 
-// 5. A message that is not whole samples is dropped: split mid-sample, nothing plays.
-await feed(player, cut(pcm, [1765, 1763]));
+// 5. A stream that does not start with the header plays nothing: the old headerless PCM, and
+// a header with another magic.
+await feed(player, cut(rawParts(pcm), [RECORD_BYTES]));
+const headerless = [leftTap, rightTap].map(a => measure(a, LEFT_HZ, rate).rms);
+await feed(player, cut([...headerPart('PCM2'), ...pcmParts(pcm)], [RECORD_BYTES]));
+const wrongMagic = [leftTap, rightTap].map(a => measure(a, LEFT_HZ, rate).rms);
+recordCase('a stream without the header plays nothing',
+    [...headerless, ...wrongMagic].every(level => level === 0), { headerless, wrongMagic });
+
+// 6. A PCM record of part of a frame (3 samples) is skipped and the records after it still
+// play: decoded, it would leave every later sample on the other channel.
+const parts = pcmParts(pcm);
+const misaligned = { bytes: record(0, pcm.subarray(0, 6)), frames: 0 };
+await feed(player, cut([...headerPart(), ...parts.slice(0, 10), misaligned, ...parts.slice(10)],
+    [RECORD_BYTES]));
 left = measure(leftTap, LEFT_HZ, rate);
 right = measure(rightTap, RIGHT_HZ, rate);
-record('odd-length messages are dropped', left.rms === 0 && right.rms === 0, details(left, right));
+problems = toneProblems(left, right);
+recordCase('a record of part of a frame is skipped', problems.length === 0,
+    { problems, ...details(left, right) });
 
-// 6. Whole-sample messages that start mid-sample are decoded a byte off: noise, not the tone.
-await feed(player, cut(pcm.slice(1), [MESSAGE_BYTES]));
-left = measure(leftTap, LEFT_HZ, rate);
-right = measure(rightTap, RIGHT_HZ, rate);
-record('a stream a byte off is not the tone', left.rms > 0 && left.fraction < 0.5 &&
-    right.fraction < 0.5, details(left, right));
+// 7. A gap is silence of its length: 0.5 s of the tone, a gap of GAP_FRAMES, 0.5 s of the tone.
+// In what the player outputs, the tone must stop, stay exactly silent, and come back
+// GAP_FRAMES later (to within a render quantum), as the player advances its clock over the
+// gap, and each part must be the tone. The recording starts once case 6 has played out.
+const GAP_FRAMES = 14400;
+const half = pcm.slice(0, RATE * 2);
+const playedOut = () => new Promise(resolve => setTimeout(resolve, (LEAD_S + 0.2) * 1000));
+await playedOut();
+const stopRecording = await startRecording(player, taps);
+await feed(player, cut([...headerPart(), ...pcmParts(half), ...gapPart(GAP_FRAMES),
+    ...pcmParts(half)], [RECORD_BYTES]));
+await playedOut();
+const output = stopRecording();
+const sound = i => output.left[i] !== 0 || output.right[i] !== 0;
+let firstSound = -1, lastSound = -1;
+for (let i = 0; i < output.left.length; i++) {
+    if (sound(i)) {
+        if (firstSound < 0) firstSound = i;
+        lastSound = i;
+    }
+}
+// The longest silent run between the first and the last sound.
+let silence = { at: -1, frames: 0 };
+for (let i = firstSound, run = 0; i >= 0 && i <= lastSound; i++) {
+    run = sound(i) ? 0 : run + 1;
+    if (run > silence.frames) silence = { at: i - run + 1, frames: run };
+}
+const heard = firstSound < 0 ? 0 : lastSound - firstSound + 1;
+// Each part, next to the silence, on each channel: its RMS and the share of its energy at that
+// channel's frequency, over 0.4 s (whole cycles of both tones) just before the silence and just
+// after it. Not from the very start: the player plays the first 20 ms of a stream faded in and
+// out and schedules it only 5 ms ahead (pcm-player.js's flush), and Firefox was measured to
+// start it 16 frames late in some runs, with the stream after it on time (from the first sound
+// to the silence: 23983 frames instead of 24000, with no discontinuity); a window that starts
+// there is not whole cycles.
+const SEGMENT_FRAMES = 19200;
+const parts7 = {
+    'before the gap': [silence.at - SEGMENT_FRAMES, silence.at],
+    'after the gap': [silence.at + silence.frames, silence.at + silence.frames + SEGMENT_FRAMES],
+};
+const segments = Object.fromEntries(Object.entries(parts7).map(([name, [from, to]]) => [name,
+    Object.fromEntries([['left', LEFT_HZ], ['right', RIGHT_HZ]].map(([channel, hz]) => {
+        const samples = output[channel].subarray(Math.max(from, 0), Math.max(to, 0));
+        return [channel, { rms: round(rms(samples)), fraction: round(toneFraction(samples, hz, rate)) }];
+    }))]));
+const gapProblems = [];
+if (firstSound <= 0) {
+    gapProblems.push(firstSound < 0 ? 'no sound recorded' : 'the recording missed the start of the sound');
+}
+if (Math.abs(silence.frames - GAP_FRAMES) > 128) {
+    gapProblems.push(`silent for ${silence.frames} frames, not ${GAP_FRAMES}`);
+}
+if (Math.abs(heard - (2 * half.length / 4 + GAP_FRAMES)) > 256) {
+    gapProblems.push(`sound from first to last over ${heard} frames, ` +
+        `not ${2 * half.length / 4 + GAP_FRAMES}`);
+}
+for (const [name, channels] of Object.entries(segments)) {
+    for (const [channel, m] of Object.entries(channels)) {
+        if (!(m.fraction >= 0.9)) gapProblems.push(`${name}: ${channel} ${m.fraction} of the energy at its tone`);
+        if (!(Math.abs(m.rms - EXPECTED_RMS) <= EXPECTED_RMS * 0.15)) {
+            gapProblems.push(`${name}: ${channel} RMS ${m.rms}, expected ${round(EXPECTED_RMS)}`);
+        }
+    }
+}
+recordCase('a gap is silence of its length', gapProblems.length === 0, {
+    problems: gapProblems, silence, heard, recorded: output.left.length, segments,
+});
 
 // If the context never started running (case 2 failed: Firefox's audio output can stall
 // under load, docs/agents_output/debugging/browser-firefox-audio-resume.md), the resume()
-// the player calls as it builds its context (createAudioContext in pcm-player.min.js, with no
-// rejection handler) is still pending, and destroy()'s close() rejects it with an
+// the player calls as start() builds its context (createAudioContext in pcm-player.min.js,
+// with no rejection handler) is still pending, and destroy()'s close() rejects it with an
 // InvalidStateError (Firefox: "Closed before resume completed"; Chrome: "AudioContext is
 // closed."). That is the failure case 2 already records; reported as an error, it would
 // replace the cases in #result.

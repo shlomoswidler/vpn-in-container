@@ -34,7 +34,8 @@
 #     hand-off (a private, tracker-less test torrent: no network contact)
 #   - qBittorrent's Host-header check (the DNS rebinding defense) refuses any
 #     name but localhost and 127.0.0.1, and its clients' URLs still work
-#   - the Firefox web UI (serving the patched noVNC files, ui.js with the
+#   - the Firefox web UI (serving the image's own noVNC cursor files, which
+#     show the viewer's native cursors, and the patched ui.js with the
 #     content hash that busts caches), private browsing as FIREFOX_PRIVATE_BROWSING
 #     in .env sets it, and at most one maximized window of each kind (normal,
 #     private)
@@ -1222,20 +1223,55 @@ if [[ "$code" == 200 ]]; then
 else
     fail "web UI at $FIREFOX_URL: HTTP $code"
 fi
-# The web UI serves the patched noVNC files the service mounts (config/cursors/README.md),
-# byte for byte (neither has a placeholder nginx substitutes), with no-cache.
-for novnc_file in core/util/cursor.js app/ui.js; do
+# The web UI serves the patched noVNC file the service mounts (config/firefox-services/README.md),
+# byte for byte (it has no placeholder nginx substitutes), with no-cache.
+served="$WORK/served-ui.js"
+novnc_headers=$(curl -s -D - -o "$served" --max-time 10 "$FIREFOX_URL/app/ui.js" || true)
+if cmp -s "$served" "$REPO/config/novnc/ui.js" &&
+    grep -qi '^cache-control: no-cache' <<<"$novnc_headers"; then
+    pass "web UI serves config/novnc/ui.js as /app/ui.js, with no-cache"
+else
+    fail "web UI's /app/ui.js is not config/novnc/ui.js with no-cache"
+fi
+# The overlay adds only the sound-start warning: turning sound back on after a reconnect is the
+# image's own ui.js's doing (connectFinished's branch for a handled first interaction).
+if grep -qF '} else if (UI.audioContext) {' "$served"; then
+    pass "web UI's /app/ui.js turns sound back on after a reconnect (the image's branch)"
+else
+    fail "web UI's /app/ui.js has no reconnect branch (} else if (UI.audioContext) {)"
+fi
+# The web UI shows the viewer's native cursors with the image's own noVNC files: the service
+# mounts nothing over them, or over the image's cursor themes, and the web UI serves them as
+# they are in the container, with no-cache, with the code that reads a cursor's name.
+firefox_mounts=$(docker inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$FIREFOX" ||
+    true)
+stray_mounts=$(grep -E '^(/opt/noVNC/|/opt/base/share/icons/|/usr/share/icons/)' \
+    <<<"$firefox_mounts" | grep -vxF /opt/noVNC/app/ui.js || true)
+if [[ -n "$firefox_mounts" && -z "$stray_mounts" ]]; then
+    pass "firefox mounts nothing over the image's noVNC cursor files or cursor themes"
+else
+    fail "firefox's mounts over noVNC or the cursor themes: '${stray_mounts}' (mounts: ${firefox_mounts//$'\n'/ })"
+fi
+for novnc_file in core/util/cursor.js core/util/cursor-keyword.js; do
+    case "$novnc_file" in
+        core/util/cursor.js) novnc_marker="import { decodeCursorKeyword } from './cursor-keyword.js'" ;;
+        core/util/cursor-keyword.js) novnc_marker="[0x56, 0x43, 0x55, 0x52]" ;;
+    esac
     served="$WORK/served-${novnc_file##*/}"
     novnc_headers=$(curl -s -D - -o "$served" --max-time 10 "$FIREFOX_URL/$novnc_file" || true)
-    if cmp -s "$served" "$REPO/config/novnc/${novnc_file##*/}" &&
+    if docker exec "$FIREFOX" cat "/opt/noVNC/$novnc_file" >"$WORK/image-${novnc_file##*/}" &&
+        cmp -s "$served" "$WORK/image-${novnc_file##*/}" &&
+        grep -qF "$novnc_marker" "$served" &&
         grep -qi '^cache-control: no-cache' <<<"$novnc_headers"; then
-        pass "web UI serves config/novnc/${novnc_file##*/} as /$novnc_file, with no-cache"
+        pass "web UI serves the image's /opt/noVNC/$novnc_file as /$novnc_file, with no-cache"
     else
-        fail "web UI's /$novnc_file is not config/novnc/${novnc_file##*/} with no-cache"
+        fail "web UI's /$novnc_file is not the image's /opt/noVNC/$novnc_file (with" \
+            "'$novnc_marker') with no-cache"
     fi
 done
-# index.html loads ui.js with the content hash of /opt/noVNC, which changes when a mounted
-# file does, so a browser that has an older ui.js cached fetches the new one.
+# index.html loads ui.js with the content hash of /opt/noVNC, which changes when the image's
+# files change (an image upgrade) or the mounted ui.js does, so a browser that has an older
+# ui.js cached fetches the new one.
 web_version=$(curl -s --max-time 10 "$FIREFOX_URL/webdata.json" |
     python3 -I -c 'import json, sys; print(json.load(sys.stdin)["webUniqueVersion"])' || true)
 # Read into a variable first: `curl | grep -q` under pipefail fails when grep stops at
