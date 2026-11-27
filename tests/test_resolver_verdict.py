@@ -2,8 +2,9 @@
 
 tests/stack/resolver_verdict.py decides the verdict from the whoami answers and the resolvers'
 autonomous system numbers; lookup_asn in tests/stack/run.sh finds those numbers, asking again
-when a lookup finds none. The function is taken out of run.sh as it is and run in bash with a
-stand-in for asn_of (the DNS lookup), so these tests run the suite's own code without a network.
+when a lookup finds none (5 tries, 2, 4, 8 and 16 s apart). The function is taken out of
+run.sh as it is and run in bash with a stand-in for asn_of (the DNS lookup) and for sleep (which
+records the waits instead), so these tests run the suite's own code without a network.
 
 The addresses are the ones seen on 2026-11-28: Cloudflare's resolver 2400:cb00:601:1024::ac47:ddae
 (announced in 2400:cb00:601::/48 by AS13335), the VPN exit 185.98.170.2 and its client subnet
@@ -61,10 +62,10 @@ class VerdictTest(unittest.TestCase):
     def test_a_lookup_that_found_no_number_is_inconclusive(self):
         # The failure seen on 2026-11-28: the resolver was Cloudflare's, but the lookup of its
         # autonomous system came back empty. That says nothing about the resolver.
-        result = verdict(vpn_asn="", vpn_asn_error="3 tries; the last failed: timed out")
+        result = verdict(vpn_asn="", vpn_asn_error="5 tries; the last failed: timed out")
         self.assertTrue(result.startswith("FAIL inconclusive: "), result)
         self.assertIn(CLOUDFLARE_NS, result)
-        self.assertIn("3 tries; the last failed: timed out", result)
+        self.assertIn("5 tries; the last failed: timed out", result)
         self.assertNotIn("not cloudflare", result)
 
     def test_an_empty_number_without_a_reason_is_still_inconclusive(self):
@@ -154,17 +155,18 @@ def lookup_asn_source() -> str:
 class LookupAsnTest(unittest.TestCase):
     """lookup_asn with asn_of replaced: each try takes the next line of a script of outcomes."""
 
-    def run_lookup(self, outcomes: list[str]) -> tuple[str, str, int, int]:
+    def run_lookup(self, outcomes: list[str]) -> tuple[str, str, int, int, list[str]]:
         """Outcomes: 'ok:<number>', 'empty' (no record) or 'fail:<error>'.
 
-        Returns asn_result, asn_error, the status and the number of tries.
+        Returns asn_result, asn_error, the status, the number of tries and the waits asked of
+        sleep (which does not wait here).
         """
         with tempfile.TemporaryDirectory() as work:
             Path(work, "outcomes").write_text("\n".join(outcomes) + "\n")
             script = (
                 "set -euo pipefail\n"
                 f"WORK={work}\n"
-                "sleep() { :; }\n"
+                'sleep() { echo "$1" >>"$WORK/sleeps"; }\n'
                 # The stand-in for the DNS lookup: the try's outcome, from the script's next line.
                 'asn_of() { local n line; n=$(cat "$WORK/tries" 2>/dev/null || echo 0); n=$((n + 1));'
                 ' echo "$n" >"$WORK/tries"; line=$(sed -n "${n}p" "$WORK/outcomes");'
@@ -172,39 +174,48 @@ class LookupAsnTest(unittest.TestCase):
                 ' fail:*) echo "Traceback (most recent call last):" >&2; echo "${line#fail:}" >&2; return 1 ;; esac; }\n'
                 + lookup_asn_source()
                 + "status=0; lookup_asn vpn 2400:cb00:601:1024::ac47:ddae || status=$?\n"
-                'printf "%s\\n%s\\n%s\\n%s\\n" "$asn_result" "$asn_error" "$status" "$(cat "$WORK/tries")"\n'
+                'printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$asn_result" "$asn_error" "$status" "$(cat "$WORK/tries")"'
+                ' "$(cat "$WORK/sleeps" 2>/dev/null | tr "\\n" " ")"\n'
             )
             result = subprocess.run(
                 ["bash", "-c", script], capture_output=True, text=True, check=False
             )
         self.assertEqual(result.returncode, 0, result.stderr)
-        asn, error, status, tries = result.stdout.split("\n")[:4]
-        return asn, error, int(status), int(tries)
+        asn, error, status, tries, sleeps = result.stdout.split("\n")[:5]
+        return asn, error, int(status), int(tries), sleeps.split()
 
     def test_first_answer_is_taken(self):
-        self.assertEqual(self.run_lookup(["ok:13335"]), ("13335", "", 0, 1))
+        self.assertEqual(self.run_lookup(["ok:13335"]), ("13335", "", 0, 1, []))
 
     def test_an_empty_answer_is_asked_again(self):
-        self.assertEqual(self.run_lookup(["empty", "ok:13335"]), ("13335", "", 0, 2))
+        self.assertEqual(self.run_lookup(["empty", "ok:13335"]), ("13335", "", 0, 2, ["2"]))
 
-    def test_a_failed_lookup_is_asked_again(self):
+    def test_a_servfail_lasting_three_tries_is_outlasted(self):
+        # The run of 2026-11-28 that failed with 3 tries: SERVFAIL on each, 2 and 4 s apart.
+        servfail = "fail:bad answer: id 4099, rcode 2"
         self.assertEqual(
-            self.run_lookup(["fail:TimeoutError: timed out", "empty", "ok:13335"]),
-            ("13335", "", 0, 3),
+            self.run_lookup([servfail, servfail, servfail, "ok:13335"]),
+            ("13335", "", 0, 4, ["2", "4", "8"]),
         )
 
-    def test_three_failures_give_the_last_error_line(self):
-        asn, error, status, tries = self.run_lookup(
-            ["empty", "fail:bad answer: id 1, rcode 2", "fail:TimeoutError: timed out"]
+    def test_five_failures_give_the_last_error_line(self):
+        asn, error, status, tries, sleeps = self.run_lookup(
+            [
+                "empty",
+                "fail:bad answer: id 1, rcode 2",
+                "empty",
+                "fail:bad answer: id 2, rcode 2",
+                "fail:TimeoutError: timed out",
+            ]
         )
-        self.assertEqual((asn, status, tries), ("", 1, 3))
-        self.assertEqual(error, "3 tries; the last failed: TimeoutError: timed out")
+        self.assertEqual((asn, status, tries, sleeps), ("", 1, 5, ["2", "4", "8", "16"]))
+        self.assertEqual(error, "5 tries; the last failed: TimeoutError: timed out")
 
-    def test_three_empty_answers_say_no_record(self):
-        asn, error, status, tries = self.run_lookup(["empty", "empty", "empty"])
-        self.assertEqual((asn, status, tries), ("", 1, 3))
+    def test_five_empty_answers_say_no_record(self):
+        asn, error, status, tries, _ = self.run_lookup(["empty"] * 5)
+        self.assertEqual((asn, status, tries), ("", 1, 5))
         self.assertEqual(
-            error, "3 tries; the last found no origin record for 2400:cb00:601:1024::ac47:ddae"
+            error, "5 tries; the last found no origin record for 2400:cb00:601:1024::ac47:ddae"
         )
 
 

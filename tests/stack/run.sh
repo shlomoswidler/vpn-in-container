@@ -322,28 +322,29 @@ zone = "origin.asn.cymru.com" if address.version == 4 else "origin6.asn.cymru.co
 print(address.reverse_pointer.rsplit(".", 2)[0] + "." + zone)' "$2") || return 1
     txt_lookup "$1" "$name" | awk -F' [|] ' 'NR == 1 { print $1 }'
 }
-# asn_of, asked up to 3 times while it finds no number (a lookup that times out
-# or comes back empty says nothing about the address): lookup_asn vpn|host IP
-# sets asn_result to the number, or leaves it empty and sets asn_error to why
-# the last try found none.
+# asn_of, asked up to 5 times while it finds no number, 2, 4, 8 and 16 s apart
+# (a lookup that times out or comes back empty says nothing about the address;
+# Team Cymru's servers answer through a resolver with an occasional SERVFAIL,
+# seen to last over 4 s): lookup_asn vpn|host IP sets asn_result to the
+# number, or leaves it empty and sets asn_error to why the last try found none.
 lookup_asn() {
     local try out last err="$WORK/asn-lookup.err"
     asn_result=""
     asn_error=""
-    for try in 1 2 3; do
+    for try in 1 2 3 4 5; do
         if out=$(asn_of "$1" "$2" 2>"$err"); then
             if [[ -n "$out" ]]; then
                 asn_result=$out
                 asn_error=""
                 return 0
             fi
-            asn_error="3 tries; the last found no origin record for $2"
+            asn_error="5 tries; the last found no origin record for $2"
         else
             last=$(tail -n 1 "$err")
-            asn_error="3 tries; the last failed: ${last:-no error output}"
+            asn_error="5 tries; the last failed: ${last:-no error output}"
         fi
-        if ((try < 3)); then
-            sleep 2
+        if ((try < 5)); then
+            sleep $((2 ** try))
         fi
     done
     return 1
