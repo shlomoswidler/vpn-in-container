@@ -323,6 +323,32 @@ zone = "origin.asn.cymru.com" if address.version == 4 else "origin6.asn.cymru.co
 print(address.reverse_pointer.rsplit(".", 2)[0] + "." + zone)' "$2") || return 1
     txt_lookup "$1" "$name" | awk -F' [|] ' 'NR == 1 { print $1 }'
 }
+# asn_of, asked up to 3 times while it finds no number (a lookup that times out
+# or comes back empty says nothing about the address): lookup_asn vpn|host IP
+# sets asn_result to the number, or leaves it empty and sets asn_error to why
+# the last try found none.
+lookup_asn() {
+    local try out last err="$WORK/asn-lookup.err"
+    asn_result=""
+    asn_error=""
+    for try in 1 2 3; do
+        if out=$(asn_of "$1" "$2" 2>"$err"); then
+            if [[ -n "$out" ]]; then
+                asn_result=$out
+                asn_error=""
+                return 0
+            fi
+            asn_error="3 tries; the last found no origin record for $2"
+        else
+            last=$(tail -n 1 "$err")
+            asn_error="3 tries; the last failed: ${last:-no error output}"
+        fi
+        if ((try < 3)); then
+            sleep 2
+        fi
+    done
+    return 1
+}
 
 qbt_preferences() { curl -s --max-time 10 "$QBT_URL/api/v2/app/preferences"; }
 # Sets qBittorrent's listening port; fails unless the API answers HTTP 200.
@@ -1113,44 +1139,26 @@ fi
 # Which resolver the outside world sees: Akamai's whoami.ds.akahelp.net
 # answers with the resolver that asked ("ns") and the client subnet it passed
 # on ("ecs"). Through 127.0.0.1 that must be the DNS over TLS provider, and it
-# must differ from what the host's own resolver shows.
+# must differ from what the host's own resolver shows (resolver_verdict.py).
 vpn_whoami=$(txt_lookup vpn whoami.ds.akahelp.net 2>/dev/null || true)
 host_whoami=$(txt_lookup host whoami.ds.akahelp.net 2>/dev/null || true)
 vpn_ns=$(awk '$1 == "ns" { print $2; exit }' <<<"$vpn_whoami")
 host_ns=$(awk '$1 == "ns" { print $2; exit }' <<<"$host_whoami")
 vpn_ns_asn=""
+vpn_asn_error=""
 host_ns_asn=""
-[[ -n "$vpn_ns" ]] && vpn_ns_asn=$(asn_of vpn "$vpn_ns" 2>/dev/null || true)
-[[ -n "$host_ns" ]] && host_ns_asn=$(asn_of host "$host_ns" 2>/dev/null || true)
-resolver_verdict=$(python3 -I -c '
-import ipaddress, sys
-(asns, vpn_whoami, vpn_asn, host_whoami, host_asn, host_ip, vpn_ip, providers) = sys.argv[1:]
-def parse(whoami):
-    fields = dict(line.split(" ", 1) for line in whoami.splitlines() if " " in line)
-    ecs = fields.get("ecs", "")
-    return fields.get("ns", ""), "/".join(ecs.split("/")[:2]) if ecs else ""
-vpn_ns, vpn_ecs = parse(vpn_whoami)
-host_ns, host_ecs = parse(host_whoami)
-if not vpn_ns:
-    sys.exit(f"FAIL no whoami answer through 127.0.0.1: {vpn_whoami!r}")
-if vpn_asn not in asns.split():
-    sys.exit(f"FAIL the resolver seen through 127.0.0.1 is {vpn_ns} (AS{vpn_asn}), not {providers} (AS{asns.strip()})")
-if vpn_ecs and host_ip and ipaddress.ip_address(host_ip) in ipaddress.ip_network(vpn_ecs, strict=False):
-    sys.exit(f"FAIL the resolver passed on the host network {vpn_ecs}")
-if not host_ns:
-    sys.exit(f"FAIL inconclusive: no whoami answer through the host resolver: {host_whoami!r}")
-# The client subnet tells the two paths apart when both pass one on; without
-# one, only resolvers of different operators do.
-if vpn_ecs and host_ecs:
-    if vpn_ecs == host_ecs:
-        sys.exit(f"FAIL through 127.0.0.1 the resolver passed on the host resolver client subnet {vpn_ecs}")
-elif not vpn_ecs and not host_ecs and (not host_asn or host_asn == vpn_asn):
-    sys.exit(f"FAIL inconclusive: no client subnet on either path, host resolver AS {host_asn!r}")
-covers = vpn_ecs and vpn_ip and ipaddress.ip_address(vpn_ip) in ipaddress.ip_network(vpn_ecs, strict=False)
-subnet = f", client subnet {vpn_ecs}" + (" (the VPN exit network)" if covers else "") if vpn_ecs else ""
-print(f"OK {vpn_ns} (AS{vpn_asn}, {providers}){subnet}")' \
-    "$provider_asns" "$vpn_whoami" "$vpn_ns_asn" "$host_whoami" "$host_ns_asn" "$host_ip" "$vpn_ip" \
-    "$dns_resolvers" 2>&1 || true)
+if [[ -n "$vpn_ns" ]]; then
+    lookup_asn vpn "$vpn_ns" || true
+    vpn_ns_asn=$asn_result
+    vpn_asn_error=$asn_error
+fi
+if [[ -n "$host_ns" ]]; then
+    lookup_asn host "$host_ns" || true
+    host_ns_asn=$asn_result
+fi
+resolver_verdict=$(python3 -I "$STACK_DIR/resolver_verdict.py" \
+    "$provider_asns" "$vpn_whoami" "$vpn_ns_asn" "$vpn_asn_error" "$host_whoami" "$host_ns_asn" \
+    "$host_ip" "$vpn_ip" "$dns_resolvers" 2>&1 || true)
 if [[ "$resolver_verdict" == OK* ]]; then
     pass "resolver seen through 127.0.0.1: ${resolver_verdict#OK }, not the host's resolver"
 else
