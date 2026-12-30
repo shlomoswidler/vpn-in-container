@@ -309,9 +309,9 @@ services:
   # ===========================================
   qbittorrent:
     # Pinned by tag and digest; upgrade deliberately and run tests/stack/run.sh.
-    # 5.3.0 with libtorrent 2.1.2 (the _v2.1.2 part of the tag). The short 5.3.0 tag does not
+    # 5.3.2 with libtorrent 2.1.3 (the _v2.1.3 part of the tag). The short 5.3.2 tag does not
     # pin libtorrent. Downgrading loses the WebUI password (5.1 can't read the [WebUI] section).
-    image: lscr.io/linuxserver/qbittorrent:5.3.0_v2.1.2-ls485@sha256:75ecbb1c89ab7b0a21c4bde40b4820e4f1649d2d56d83b91913422155e8d2a5f
+    image: lscr.io/linuxserver/qbittorrent:5.3.2_v2.1.3-ls497@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
     container_name: qbittorrent
     logging: *logging
     network_mode: service:vpn
@@ -379,7 +379,7 @@ services:
   # ===========================================
   qsticky:
     # Pinned by tag and digest; upgrade deliberately and run tests/stack/run.sh.
-    image: ghcr.io/monstermuffin/qsticky:2.4.3@sha256:27c19a7acc9fb8b39c2b5ebee3183190a3920afbb1c43342b01c7752c02a02d3
+    image: ghcr.io/monstermuffin/qsticky:2.5.0@sha256:6c61c54a9fe31b18d6f4a6a32348874e71143888287d0be317e01f0bcdff8de1
     container_name: qsticky
     logging: *logging
     network_mode: service:vpn
@@ -527,7 +527,7 @@ services:
     # No CONTAINERS/ALLOW_RESTARTS env on purpose: if the template mount stopped being
     # used, the image's defaults would deny container access and autoheal would fail visibly.
     # Pinned by tag and digest; upgrade deliberately and run tests/stack/run.sh.
-    image: lscr.io/linuxserver/socket-proxy:3.4.7-r0-ls104@sha256:4e5e59efd3338205561c54262581992036e5a36ccca97d487b1d4ec41f9adc58
+    image: lscr.io/linuxserver/socket-proxy:3.4.11-r0-ls111@sha256:82cd81286ce9b7378d33ed21163fab119dbd36682d165a9e6eff4355ab5fde59
     container_name: autoheal-proxy
     logging: *logging
     # unless-stopped, like every service (see vpn).
