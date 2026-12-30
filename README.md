@@ -544,8 +544,8 @@ The e2e, browser and stack suites do not run there. The lint tools run from the 
 in the workflow, so the same checks run locally with, for example:
 
 ```bash
-docker run --rm -v "$PWD:/mnt:ro" -w /mnt mvdan/shfmt:v3.14.1 -d .
-docker run --rm -v "$PWD:/io:ro" -w /io ghcr.io/astral-sh/ruff:0.17.2 format --check .
+docker run --rm -v "$PWD:/mnt:ro" -w /mnt mvdan/shfmt:v3.15.0 -d .
+docker run --rm -v "$PWD:/io:ro" -w /io ghcr.io/astral-sh/ruff:0.17.8 format --check .
 ```
 
 ### Test VPN Connection
