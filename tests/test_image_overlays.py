@@ -76,9 +76,9 @@ def original(overlay) -> bytes:
     )
 
 
-# The image's files: jlesage/firefox v26.11.3's app/ui.js (the base image's own UI, from
-# jlesage/docker-baseimage-gui v4.15.1), and /etc/services.d/app/kill (the script that quits
-# Firefox when the container stops), the same in v26.11.1 and v26.11.3.
+# The image's files: jlesage/firefox v26.12.2's app/ui.js (the base image's own UI, from
+# jlesage/docker-baseimage-gui v4.15.4), and /etc/services.d/app/kill (the script that quits
+# Firefox when the container stops), the same in v26.11.1 through v26.12.2.
 RECORDED = {
     "ui.js": "aadade276aa2548e75de697000c8f9039723ebae0c23ddcacd5e960ca7e9689a",
     "kill": "ddd125fb476c46328927905d8ebacc8dc25f4d21c98c690b9062dc3026918df8",

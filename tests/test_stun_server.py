@@ -76,7 +76,7 @@ class ServerTests(unittest.TestCase):
             port = free.getsockname()[1]
             free.close()
             server = subprocess.Popen(
-                [sys.executable, "-I", str(STUN_SERVER), str(port), "198.51.100.9"],
+                [sys.executable, "-I", str(STUN_SERVER), "127.0.0.1", str(port), "198.51.100.9"],
                 stderr=subprocess.PIPE,
             )
             try:
@@ -105,7 +105,7 @@ class ServerTests(unittest.TestCase):
             capture_output=True, text=True, timeout=30, check=False,
         )  # fmt: skip
         self.assertEqual(result.returncode, 2)
-        self.assertIn("Usage: stun_server.py PORT MAPPED_IP", result.stderr)
+        self.assertIn("Usage: stun_server.py BIND_IP PORT MAPPED_IP", result.stderr)
 
 
 if __name__ == "__main__":

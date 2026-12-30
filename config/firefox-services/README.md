@@ -41,7 +41,7 @@ image changed in that file. For each, three files in the overlay's directory
 - `NAME.upstream.sha256`: the checksum of the image's file, with its path under
   its image directory (`/opt/noVNC` or `/etc/services.d/app`). For `ui.js`, the
   base image's (jlesage/docker-baseimage-gui) own web UI; for `kill`,
-  jlesage/firefox's own (the same in v26.11.1 and v26.11.3).
+  jlesage/firefox's own (the same in v26.11.1 through v26.12.2).
 - `NAME.patch`: the change, as `diff -u` output. `ui.js.patch` adds
   `checkAudioStarted()` (with `AUDIO_START_TIMEOUT`, 5000 ms, and
   `AUDIO_START_MESSAGE`), called in `updateAudio()` right after it starts the

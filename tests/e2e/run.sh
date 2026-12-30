@@ -1078,6 +1078,36 @@ tab_prefix() {
     fi
 }
 
+# watch_windows starts recording Firefox's visible browser windows, one line of
+# ids per look, without a pause (a pop-up's window lasts for a few looks), and
+# check_no_new_window LABEL stops it and checks that no line has more than one.
+# The checks of the tabs can't tell: a window that opens and closes again leaves
+# the same tabs, because single-window.cfg moves a new window's tabs into the
+# first one. The loop runs inside the container, in one docker exec, and ends
+# when the file it looks for appears.
+WATCH_STOP=/tmp/e2e-watch-stop
+watch_windows() {
+    in_x sh -c "rm -f $WATCH_STOP; while [ ! -e $WATCH_STOP ]; do
+        echo \$(xdotool search --onlyvisible --classname Navigator); done" \
+        >"$WORK/window-list" 2>/dev/null &
+    WATCH_PID=$!
+}
+check_no_new_window() {
+    local most lines
+    in_x touch "$WATCH_STOP" || true
+    wait "$WATCH_PID" 2>/dev/null || true
+    read -r lines most < <(awk 'NF > most { most = NF } END { print NR, most + 0 }' \
+        "$WORK/window-list")
+    checks=$((checks + 1))
+    if ((most == 1)); then
+        printf 'ok    %-22s never more than one window (%s looks)\n' "$1" "$lines"
+    else
+        printf 'FAIL  %-22s want one window at every look, got up to %s (%s looks): %s\n' \
+            "$1" "$most" "$lines" "$(uniq -c "$WORK/window-list" | paste -sd ';' -)"
+        failures=$((failures + 1))
+    fi
+}
+
 # Prints the ids of Firefox's visible browser windows, space-separated.
 browser_windows() {
     in_x xdotool search --onlyvisible --classname Navigator 2>/dev/null | paste -sd ' ' -
@@ -1626,6 +1656,12 @@ appmenu_last_item() {
     y=$(sed -n 's/^Y=//p' <<<"$geometry")
     width=$(sed -n 's/^WIDTH=//p' <<<"$geometry")
     height=$(sed -n 's/^HEIGHT=//p' <<<"$geometry")
+    # The window holds the menu's shadow too, which can end past the screen's
+    # right edge (by 1 px on v26.12.2, whose ☰ button is 2 px further right than
+    # v26.11.3's); the probe reads only what is on the screen.
+    if ((x + width > DISPLAY_W)); then
+        width=$((DISPLAY_W - x))
+    fi
     deadline=$((SECONDS + 15))
     while :; do
         if ((SECONDS >= next_end)); then
@@ -1824,12 +1860,15 @@ scenario_5b() {
         drag 100 20 "$drop_right_x" "$drop_right_y"
     # Pop-ups: window.open() with a size asks for a 400x300 pop-up window, one
     # without features and a target="_blank" link for a new window or tab.
+    watch_windows
     check_single_window popup "shift-click main popup" popup \
         in_x xdotool mousemove "$((DISPLAY_W / 2))" "$popup_y" click 1
     check_single_window popup-plain "shift-click main popup popup-plain" popup-plain \
         in_x xdotool mousemove "$((DISPLAY_W / 2))" "$popup_plain_y" click 1
     check_single_window target-blank "shift-click main popup popup-plain blank" blank \
         in_x xdotool mousemove "$((DISPLAY_W / 2))" "$blank_y" click 1
+    # They open as tabs at once, not as windows whose tabs then move in.
+    check_no_new_window popups-no-window
     # Another private window (here every window is private): its tab moves in too.
     check_single_window private-window "$SC5_TABS" private open_private_window private
 }
@@ -2291,7 +2330,7 @@ scenario_8() {
         ip link set e2e-default up && ip route add default dev e2e-default"
     docker run -d --rm --name "$CONTAINER-stun" --network "container:$CONTAINER" \
         -v "$E2E_DIR:/e2e:ro" "$PROBE_IMAGE" \
-        python -I /e2e/stun_server.py 3478 "$STUN_MAPPED" >/dev/null
+        python -I /e2e/stun_server.py "$OTHER_ADDRESS" 3478 "$STUN_MAPPED" >/dev/null
     # Port 3478 is 0D96 in /proc/net/udp.
     deadline=$((SECONDS + 30))
     until docker exec "$CONTAINER" grep -q ':0D96 ' /proc/net/udp; do

@@ -123,7 +123,7 @@ services:
     # image's files) and config/firefox-services/xrdb-sync (added to the image's xrdb service)
     # are built against this version. Re-check them before upgrading (see
     # config/firefox-services/README.md).
-    image: jlesage/firefox:v26.11.3@sha256:c1f2a060722946329871aa2811bd0a56a97de3d5ea149089dd5a823f0800ce65
+    image: jlesage/firefox:v26.12.2@sha256:1a9120b786a1c03521d91fa5977543947a33abe7c03462e40de6f320864610e9
     container_name: firefox-novnc
     logging: *logging
     network_mode: service:vpn
@@ -171,11 +171,12 @@ services:
       - FF_PREF_PRIVATE_BROWSING=browser.privatebrowsing.autostart=${FIREFOX_PRIVATE_BROWSING:-false}
       # Load config/firefox-chrome/userChrome.css (mounted below)
       - FF_PREF_USERCHROME=toolkit.legacyUserProfileCustomizations.stylesheets=true
-      # Single window: a tab dropped outside the tab strip stays put. Firefox would otherwise
-      # un-maximize the window (only tab) or open a new one (see config/firefox-autoconfig/).
-      - FF_PREF_TAB_DETACH=browser.tabs.allowTabDetach=false
-      # Pages' window.open() popups open as tabs, and pages can't move or resize windows
-      - FF_PREF_POPUPS_IN_TABS=browser.link.open_newwindow.restriction=0
+      # Single window: the image's own defaults (firefox-branding.js, since v26.12.2) keep a
+      # tab dropped outside the tab strip in place (browser.tabs.allowTabDetach) and open
+      # pages' window.open() popups as tabs (browser.link.open_newwindow.restriction), so
+      # there are no entries for them here; tests/e2e/run.sh scenarios 5a and 5b fail if an
+      # image stops doing either. Pages can't move or resize windows
+      # (FF_PREF_NO_WINDOW_MOVE_RESIZE, below); config/firefox-autoconfig/ does the rest.
       # Closing the last tab (Ctrl+W) opens a new one instead of closing the window, whose
       # end would stop the container. The image's firefox-branding.js sets the same, but the
       # single window must not depend on an image default (Firefox's own is true). While the
